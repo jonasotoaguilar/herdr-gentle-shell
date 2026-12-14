@@ -17,12 +17,9 @@ const ROOT = path.resolve(__dirname, '..');
 const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const SHIPPED = PKG.files ?? [];
 
-// Commands and agent tools the package no longer implements. The session
-// opener was renamed to `herdr_session_open` (S8): the old worktree-only name
-// is gone, and no document may teach it. `/herdr-gentle:customize` is NOT here:
-// the command is back with two local switches only (sidebar agent rows, Moshi
-// notifications), so it is a shipped surface again — its removed `Plugin tools`
-// and `Reset` sections are pinned by tools/herdr-cleanup-surface.test.js.
+// Commands and agent tools the package no longer implements after the
+// state-only cleanup: session opener, customize panel/bridge/command, Moshi,
+// sidebar/theme switches, worktree/ODD/issues tools.
 const REMOVED_SURFACE = [
   '/herdr-gentle:odd',
   '/herdr-gentle:issues',
@@ -33,6 +30,11 @@ const REMOVED_SURFACE = [
   'worktree_close',
   'worktree_warp',
   'worktree_session_open',
+  'herdr_session_open',
+  '/herdr-gentle:customize',
+  'gentle-shell-bridge',
+  'gentle-moshi.json',
+  'gentle-theme.json',
 ];
 
 // Modules whose only consumers were the removed tools, panels and readers.
@@ -50,6 +52,15 @@ const OBSOLETE_MODULES = [
   'tui-paint.js',
   'view-layout.js',
   'worktree-mode.js',
+  'customize-panel.js',
+  'customize-rows.js',
+  'gentle-sidebar.js',
+  'herdr-session-open.js',
+  'herdr-theme-apply.js',
+  'herdr-theme-config.js',
+  'pi-extension-exclusion.js',
+  'theme-projection.js',
+  'theme-store.js',
 ];
 
 const TEXT_EXTENSIONS = new Set(['.js', '.ts', '.md', '.json', '.toml', '.mjs', '.sh']);

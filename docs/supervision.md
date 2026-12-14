@@ -1,4 +1,4 @@
-# Supervision (daemon lifecycle, recovery, interruptions, sidebar gate)
+# Supervision (daemon lifecycle, recovery, interruptions)
 
 The consumer daemon (`herdr-plugin/bin/gentle-status.js`) polls `agent list`, reduces
 each pane with `herdr-plugin/lib/gentle-tokens.js`, and publishes the owned `gentle_*`
@@ -17,9 +17,8 @@ tokens carrying private data are added here.
 - `node herdr-plugin/bin/gentle-status.js --refresh` — ensure exactly one daemon,
   then request a coalesced immediate refresh. Prints `already running`
   or `daemon started` plus `refresh requested` (exit 0). Renders no
-  frame itself, so it can never become a second ledger writer loop, and
-  never touches the sidebar flag, so event hooks cannot silently
-  reactivate a deselected sidebar. This is the command event hooks use:
+  frame itself, so it can never become a second ledger writer loop. This is
+  the command event hooks use:
   `pane.agent_detected`, `pane.agent_status_changed`, `pane.exited`,
   `pane.closed` (all confirmed in the installed 0.9.4 schema; minimum
   Herdr version is parent-owned).
@@ -80,26 +79,13 @@ the fixed reason are stored or exposed.
 - Persisted only when records change (prior sightings stay memory-only);
   writes are atomic (tmp + rename). No sidebar vocabulary changes.
 
-## Sidebar gate (S7 shared surface)
-
-The sibling sidebar unit owns writing `<stateDir>/gentle-sidebar-mode.json`
-(`{version:1,enabled:boolean}`); the daemon only reads it, every frame,
-so toggles apply without a restart. Missing file defaults to enabled
-(current installations unchanged). Valid `enabled:false` selects the
-native sidebar: the daemon publishes no sidebar tokens and clears only
-its owned family once per pane (transport failure retries on the next
-frame and arms the fast cycle). Malformed content fails closed as
-disabled — a truthy check could otherwise reactivate a deliberately
-disabled mode — with one stderr/err-file report per distinct content.
-The daemon never writes the flag.
-
 ## Environment
 
 - `GENTLE_STATUS_STATE_DIR` (else `HERDR_PLUGIN_STATE_DIR` only when it is
   the directory this package derives for that name under the resolved state
   home — canonically compared, so a symlinked or relative spelling of it
   still qualifies — else the default plugins state dir) — pidfile, refresh
-  request, ledger, err log, sidebar flag. All fixtures in tests; never live
+  request, ledger, err log. All fixtures in tests; never live
   global state. An install whose Herdr state home differs from the Pi/XDG
   state home therefore ignores Herdr's injected path and uses the derived
   stored directory, which is what keeps a single publisher.

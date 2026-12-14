@@ -31,13 +31,6 @@
 // GENTLE_SHELL_INSTALL_ROOT, else GENTLE_SHELL_HOME, else
 // <XDG_DATA_HOME|~/.local/share>/gentle-shell/install.
 //
-// S7 sidebar gate: the sibling sidebar writer owns
-// <stateDir>/gentle-sidebar-mode.json ({version:1,enabled:boolean}); this
-// daemon only reads it. Missing defaults to enabled (current installs
-// unchanged); enabled:false (or malformed, fail-closed) suppresses all
-// sidebar publishes and clears only the owned family once per pane. No
-// daemon path — including --refresh — ever writes the flag.
-//
 // Transport mirrors herdr-pi-tree lib/ipc.js + lib/herdr.js: socket calls
 // with one CLI fallback each, so a misbehaving socket degrades to slow, not
 // broken. A failed snapshot is "no data", never "empty": nothing is
@@ -259,20 +252,13 @@ function herdrStateDir() {
 // directory this package derives for that name under the resolved state home
 // (S1c); any other path — including an owned basename under another root — is
 // ignored and the derived active-id dir is used instead. GENTLE_STATUS_STATE_DIR (explicit user
-// override) is always used as-is. This family is IDENTICAL in the sidebar,
-// diagnostics, worktree-mode and state-extension resolvers. The daemon also
-// WRITES here (pidfile, mode, ledger), so a file it cannot see is a file whose
-// dir it splits off: the stored ODD/Issues toggle then reads as missing, i.e.
-// enabled.
+// override) is always used as-is. This family is IDENTICAL in the diagnostics,
+// perf-trace and state-extension resolvers. The daemon also WRITES here
+// (pidfile, ledger), so a file it cannot see is a file whose dir it splits off.
 const STATE_KNOWN_FILES = [
-  'gentle-sidebar-mode.json',
-  'gentle-moshi.json',
-  'pi-extension-exclusion-owned',
   'gentle-status.pid',
   'gentle-interruptions.json',
   'installer-state',
-  'gentle-worktree-mode.json',
-  'gentle-plugin-tools.json',
 ];
 // S1c: the only basenames an injected state dir may have to be honoured — the
 // active plugin id Herdr injects today and the stored canonical segment — and
@@ -386,62 +372,6 @@ function stateRoot() {
 }
 
 const PID_FILE = () => path.join(stateRoot(), 'gentle-status.pid');
-const SIDEBAR_MODE_FILE = () => path.join(stateRoot(), 'gentle-sidebar-mode.json');
-const SIDEBAR_MODE_MAX_BYTES = 64 * 1024;
-
-// S7 shared gate (sidebar writer owns writing this flag; the daemon only
-// reads): {version:1,enabled:boolean}. Missing file defaults to enabled,
-// preserving current installations. enabled:false selects the native
-// sidebar: this daemon publishes no sidebar tokens and clears only its own
-// family once per pane (retrying transport failures). Malformed content
-// fails closed as disabled — a naive truthy check could otherwise silently
-// reactivate a deliberately disabled mode — with one bounded error report
-// per distinct content (see reportSidebarModeError). The flag carries no
-// tokens or pane data, and no daemon path (including --refresh hooks)
-// ever writes it.
-function readSidebarMode() {
-  let stat;
-  try {
-    stat = fs.statSync(SIDEBAR_MODE_FILE());
-    if (stat.size > SIDEBAR_MODE_MAX_BYTES) return { enabled: false, malformed: true, raw: '<oversize>' };
-  } catch {
-    return { enabled: true, malformed: false, raw: null };
-  }
-  let raw;
-  try {
-    raw = fs.readFileSync(SIDEBAR_MODE_FILE(), 'utf8');
-  } catch {
-    return { enabled: true, malformed: false, raw: null };
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { enabled: false, malformed: true, raw };
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { enabled: false, malformed: true, raw };
-  }
-  if (parsed.version !== 1 || typeof parsed.enabled !== 'boolean') {
-    return { enabled: false, malformed: true, raw };
-  }
-  return { enabled: parsed.enabled, malformed: false, raw: null };
-}
-
-// Bounded malformed-flag report: one stderr line plus one err-file entry
-// per distinct flag content. Never throws; never spams per pane/frame.
-function reportSidebarModeError(state, raw) {
-  const key = `${String(raw).length}:${String(raw).slice(0, 1024)}`;
-  if (state && state.sidebarModeErrorReported === key) return;
-  if (state) state.sidebarModeErrorReported = key;
-  const message = 'gentle-status: sidebar mode flag unreadable; sidebar publishing disabled';
-  try {
-    console.error(message);
-  } catch {
-    // stderr is best-effort; the err file below is the durable record.
-  }
-  logError(new Error(`${message} (raw: ${String(raw).slice(0, 200)})`));
-}
 const LEDGER_FILE = () => path.join(stateRoot(), 'gentle-status-notified.json');
 const ERR_FILE = () => path.join(stateRoot(), 'gentle-status.err');
 
@@ -1029,16 +959,9 @@ async function scanGsPanes(state) {
 // only thing that can answer "is a real agent there now?": an unchanged group
 // owes nothing, a changed one releases the label and re-decides immediately, so
 // `gs` never masks a detection for longer than the beat it appeared in.
-async function gsBeat(state, sidebarEnabled) {
+async function gsBeat(state) {
   const gsState = state.gs;
   if (!gsState) return;
-  if (sidebarEnabled !== true) {
-    // The sidebar is disabled (or its flag is unreadable): this plugin's label
-    // is not shown, so it must stop holding agent authority as well.
-    await releaseGsHeld(state);
-    gsState.scanPending = false;
-    return;
-  }
   if (gsState.scanPending) {
     gsState.scanPending = false;
     await scanGsPanes(state);
@@ -1065,9 +988,8 @@ async function gsBeat(state, sidebarEnabled) {
 
 // DESIGN §7 notification ownership: desktop attention is native Herdr —
 // this consumer emits `herdr notification` for nothing. The ask token still
-// drives the sidebar ask display; the Moshi phone path lives in the
-// producer extension. This daemon keeps no notification ledger and tracks
-// no in-flight sends.
+// drives the sidebar ask display. This daemon keeps no notification ledger and
+// tracks no in-flight sends.
 
 /* ------------------------------------------------------------ frame */
 
@@ -1155,12 +1077,7 @@ async function frame(state, opts = {}) {
     debug('snapshot failed; skipping frame');
     return;
   }
-  // S7 gate: read every frame so a sidebar toggle applies on the next
-  // poll/event refresh without a daemon restart. Malformed fails closed.
-  const sidebar = readSidebarMode();
-  if (sidebar.malformed) reportSidebarModeError(state, sidebar.raw);
   const live = new Set();
-  const liveOwned = []; // owned pane ids (disabled-mode clear-once)
   const sightings = {}; // paneId -> {entry, reduced} (ledger, daemon only)
   const publishJobs = [];
   let nearestExpiry = null;
@@ -1201,12 +1118,6 @@ async function frame(state, opts = {}) {
       nearestExpiry = doneView.recedeAt;
     }
     sightings[paneId] = { entry, reduced };
-    if (!sidebar.enabled) {
-      // Native sidebar selected (or malformed flag): never compose a
-      // publish; the clear-once phase below handles owned leftovers.
-      liveOwned.push(paneId);
-      continue;
-    }
     // Ask activity keeps the P1 fast cycle armed while a question waits.
     // Desktop attention itself is native (DESIGN §7): no toast here.
     if (reduced.display === 'ask' && reduced.notify && state.pollObserved) {
@@ -1230,42 +1141,14 @@ async function frame(state, opts = {}) {
   // The next sleep may not outlive the soonest hold it just drew.
   state.nearestExpiry = nearestExpiry;
   // Publishes land every frame; with no notification path nothing gates them.
-  // Suppressed entirely while the native sidebar is selected (S7 gate).
-  if (sidebar.enabled) {
-    const publishResults = await Promise.all(
-      publishJobs.map(async (job) => ({ job, ok: await reportChunked(SOURCE, job.paneId, job.patch) })),
-    );
-    for (const { job, ok } of publishResults) {
-      if (ok) lastSent.set(job.paneId, job.signature);
-      else {
-        if (state.pollObserved) state.pollObserved.failure = true;
-        debug(`publish failed for pane ${job.paneId}; will retry next frame`);
-      }
-    }
-  } else {
-    // Disabled clear-once: remove ONLY the owned family from live panes
-    // so native selection leaves no gentle_* residue, then stop — one
-    // successful clear per pane per tracking window. Transport failure
-    // leaves the pane unmarked for retry on the next frame (and arms the
-    // fast poll cycle via pollObserved.failure). Producer and foreign
-    // tokens are never touched: clearOwnedFamily is the single scoped
-    // sweeper. clearOwnedFamily drops lastSent, so re-enable republishes.
-    if (!state.clearedWhileDisabled || !(state.clearedWhileDisabled instanceof Set)) {
-      state.clearedWhileDisabled = new Set();
-    }
-    // Bounded tracking: on overflow forget and re-clear once (harmless —
-    // clears are idempotent and scoped to the owned family).
-    if (state.clearedWhileDisabled.size > 512) state.clearedWhileDisabled.clear();
-    for (const paneId of liveOwned) {
-      if (state.clearedWhileDisabled.has(paneId)) continue;
-      let ok = false;
-      try {
-        ok = await clearOwnedFamily(paneId);
-      } catch (error) {
-        logError(error);
-      }
-      if (ok) state.clearedWhileDisabled.add(paneId);
-      else if (state.pollObserved) state.pollObserved.failure = true;
+  const publishResults = await Promise.all(
+    publishJobs.map(async (job) => ({ job, ok: await reportChunked(SOURCE, job.paneId, job.patch) })),
+  );
+  for (const { job, ok } of publishResults) {
+    if (ok) lastSent.set(job.paneId, job.signature);
+    else {
+      if (state.pollObserved) state.pollObserved.failure = true;
+      debug(`publish failed for pane ${job.paneId}; will retry next frame`);
     }
   }
 
@@ -1286,7 +1169,7 @@ async function frame(state, opts = {}) {
   // publish: bounded discovery on the frames that asked for one, then the
   // per-beat re-check of whatever this plugin currently reports.
   try {
-    await gsBeat(state, sidebar.enabled);
+    await gsBeat(state);
   } catch (error) {
     logError(error);
   }
@@ -1301,7 +1184,7 @@ async function frame(state, opts = {}) {
   }
   // Counts only, never pane ids, cwd, tokens or their values: `panes` is the
   // owned panes this frame reduced and `tokens` the token NAMES it published
-  // (0 when nothing changed or the native sidebar is selected).
+  // (0 when nothing changed).
   if (tracing) {
     let tokens = 0;
     for (const job of publishJobs) tokens += Object.keys(job.patch).length;
@@ -1408,11 +1291,10 @@ const REFRESH_FILE = (dir = stateRoot()) => path.join(dir, 'gentle-status.refres
 // Coalesced immediate-refresh request: event hooks, the producer extension
 // (after every landed token report) and operators touch this file; the daemon
 // loop consumes it (delete) and runs one extra frame. N concurrent requests
-// collapse to one frame. The file carries only a timestamp — never tokens,
-// pane data, or sidebar mode — so an
-// event-triggered wake cannot self-feedback: this daemon's own metadata
-// writes emit no agent lifecycle events, --refresh itself publishes
-// nothing, and the sidebar flag is never written here.
+// collapse to one frame. The file carries only a timestamp — never tokens or
+// pane data — so an event-triggered wake cannot self-feedback: this daemon's
+// own metadata writes emit no agent lifecycle events and --refresh itself
+// publishes nothing.
 function requestRefresh() {
   try {
     fs.writeFileSync(REFRESH_FILE(), String(Date.now()), 'utf8');
@@ -1503,8 +1385,6 @@ async function run() {
     nearestExpiry: null,
     interruptionsPrior: {},
     interruptions: interruptions.loadInterruptions(stateRoot()),
-    clearedWhileDisabled: new Set(),
-    sidebarModeErrorReported: null,
     subscriptionErrorReported: null,
     gs: createGsState(),
   };
@@ -1630,8 +1510,7 @@ async function main() {
   if (mode === '--refresh') {
     // Recovery + acceleration: ensure exactly one daemon, then request a
     // coalesced immediate refresh. Never renders a frame here, so this
-    // path can never become a second interruption-ledger writer; never
-    // touches the S7 sidebar flag, so hooks cannot silently reactivate it.
+    // path can never become a second interruption-ledger writer.
     const live = daemonAlive();
     if (live !== null) {
       console.log(`gentle-status: already running (pid ${live})`);
@@ -1717,7 +1596,6 @@ if (require.main === module) {
     takeRefresh,
     requestGsScan,
     takeGsScanRequest,
-    readSidebarMode,
     nextSubscribeDelayMs,
     startEventSubscription,
     eventKindOf,

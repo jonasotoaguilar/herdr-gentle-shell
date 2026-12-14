@@ -12,12 +12,13 @@
 // of the process: `done` plus the finish notification never arrived (live
 // capture /tmp/done-watch3.log).
 //
-// The contract now: a live job is pending WORK, never a display state. A settled
-// session still waiting on a job renders the pink generic `gentle` (the
-// root-session marker), `done` waits until the job set clears, and the snapshot
-// is trusted only while it is ours and fresh — a stale or foreign snapshot
-// counts as zero jobs (fail OPEN), so it can never latch the row again. No job
-// token exists in either direction.
+// The contract now (odd/tasks/state-only.md S6): a live job is pending WORK,
+// never a display state. A settled session still waiting on a job renders the
+// pink generic `gentle` (the root-session marker), `done` waits until an
+// authoritative snapshot/edge clears the job set, and a snapshot past the
+// re-sync bound requests a replay from Gentle Shell instead of counting as zero
+// jobs — a running job must never be mistaken for a finished session. A foreign
+// session's snapshot is ignored. No job token exists in either direction.
 
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -40,7 +41,6 @@ const contract = require('../herdr-plugin/lib/gentle-tokens.js');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gentle-herdr-done-'));
 const herdrSock = path.join(root, 'herdr.sock');
-const moshiSock = path.join(root, 'moshi.sock');
 const stateDir = path.join(root, 'state');
 const sessionFile = path.join(root, 'sess.jsonl');
 fs.mkdirSync(stateDir, { recursive: true });
@@ -48,18 +48,15 @@ fs.writeFileSync(sessionFile, '{"type":"session"}\n');
 const SESSION_HASH = contract.expectedSessionHash({
   agent_session: { agent: 'pi', kind: 'path', value: sessionFile },
 });
-fs.writeFileSync(path.join(stateDir, 'gentle-moshi.json'), '{"enabled":true}\n');
 const fakeHerdr = path.join(root, 'herdr-fake.sh');
 fs.writeFileSync(fakeHerdr, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
 process.env.HERDR_ENV = '1';
 process.env.HERDR_SOCKET_PATH = herdrSock;
 process.env.HERDR_BIN_PATH = fakeHerdr;
-process.env.MOSHI_SOCKET_PATH = moshiSock;
 process.env.GENTLE_STATUS_STATE_DIR = stateDir;
 
 const herdrFrames = [];
-const moshiFrames = [];
 
 function socketListener(record, { reply = false } = {}) {
   return (conn) => {
@@ -95,20 +92,14 @@ function socketListener(record, { reply = false } = {}) {
 }
 
 const herdrServer = net.createServer(socketListener(herdrFrames, { reply: true }));
-const moshiServer = net.createServer(socketListener(moshiFrames));
 herdrServer.unref();
-moshiServer.unref();
 const listening = Promise.all([
   new Promise((resolve) => herdrServer.listen(herdrSock, resolve)),
-  new Promise((resolve) => moshiServer.listen(moshiSock, resolve)),
 ]);
 
 after(() => {
   try {
     herdrServer.close();
-  } catch {}
-  try {
-    moshiServer.close();
   } catch {}
   try {
     fs.rmSync(root, { recursive: true, force: true });
@@ -151,9 +142,6 @@ const nativeStatesFrom = (paneId, from) =>
     .slice(from)
     .filter((f) => f?.method === 'pane.report_agent')
     .map((f) => f.params.state);
-
-const finishesFrom = (from) =>
-  moshiFrames.slice(from).filter((f) => f && f.category === 'task_complete');
 
 function harness() {
   const handlers = new Map();
@@ -305,7 +293,6 @@ async function assertToolFailureChangesNothing(h, paneId, fireFailure) {
   assert.ok(before, 'the working turn published its state before the failure');
   const framesFrom = cursor(paneId);
   const labelsFrom = h.labels().length;
-  const phoneFrom = moshiFrames.length;
   fireFailure();
   await settle(450);
   assert.deepEqual(
@@ -324,11 +311,6 @@ async function assertToolFailureChangesNothing(h, paneId, fireFailure) {
     nativeStatesFrom(paneId, framesFrom),
     [],
     'a failed tool call publishes no native state',
-  );
-  assert.deepEqual(
-    moshiFrames.slice(phoneFrom),
-    [],
-    'a failed tool call sends no phone envelope',
   );
   // The turn keeps its own edges: the settle still reaches native idle and the
   // finish still ships, which the error leg used to hold back.
@@ -401,7 +383,6 @@ test('S-E2/S-E3: a run that stops on an error shows our label only, never native
   const { h, paneId } = await workingTurn();
   const framesFrom = cursor(paneId);
   const labelsFrom = h.labels().length;
-  const phoneFrom = moshiFrames.length;
 
   h.fire('message_end', { message: { role: 'assistant', content: [], stopReason: 'error' } });
   await settle(500);
@@ -417,11 +398,6 @@ test('S-E2/S-E3: a run that stops on an error shows our label only, never native
     nativeStatesFrom(paneId, framesFrom).filter((state) => state === 'blocked'),
     [],
     'native blocked fires the host NeedsAttention toast + sound: an error never claims it',
-  );
-  assert.deepEqual(
-    moshiFrames.slice(phoneFrom),
-    [],
-    'error never reaches the phone channel',
   );
 
   // The label survives the settle of the run that died: it is the state, not a
@@ -514,7 +490,6 @@ const publishedErrorToken = (frame) => {
 test('S-E5: a run error publishes its own durable token, never native blocked', async () => {
   const { h, paneId } = await workingTurn();
   const framesFrom = cursor(paneId);
-  const phoneFrom = moshiFrames.length;
 
   await fireRunError(h);
   const beat = await waitFrom(
@@ -545,11 +520,6 @@ test('S-E5: a run error publishes its own durable token, never native blocked', 
     nativeStatesFrom(paneId, 0).at(-1),
     'working',
     'the pane stays on the only attention-free native state',
-  );
-  assert.deepEqual(
-    moshiFrames.slice(phoneFrom),
-    [],
-    'an error never sends a phone envelope',
   );
 });
 
@@ -683,7 +653,6 @@ test('a fresh job snapshot keeps the settled row on gentle and holds the finish'
   const { module, paneId } = await loadRuntime();
   const h = harness();
   module.default(h.pi);
-  const moshiBefore = moshiFrames.length;
   h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1')]));
 
   const from = await startAndSettle(h, paneId);
@@ -697,7 +666,6 @@ test('a fresh job snapshot keeps the settled row on gentle and holds the finish'
 
   await settle(700);
   assert.deepEqual(doneValuesFrom(paneId, from), [], 'the finish never appears while the job waits');
-  assert.equal(finishesFrom(moshiBefore).length, 0, 'no finish notification while the job waits');
   assert.deepEqual(
     nativeStatesFrom(paneId, 0).filter((state) => state === 'idle'),
     [],
@@ -726,12 +694,11 @@ test('no job token name is ever published, not even a clear', async () => {
   assert.deepEqual(names, [], 'the producer writes no job-named token in either direction');
 });
 
-test('when the job set clears, done mints once and notifies once', async () => {
+test('when the job set clears, done mints once', async () => {
   await listening;
   const { module, paneId } = await loadRuntime();
   const h = harness();
   module.default(h.pi);
-  const moshiBefore = moshiFrames.length;
   h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1'), job('job-2', 'monitor')]));
 
   const settledAt = await startAndSettle(h, paneId);
@@ -750,37 +717,53 @@ test('when the job set clears, done mints once and notifies once', async () => {
   );
 
   await settle(700);
-  assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish notification for one finish');
 });
 
-test('a stale job snapshot never blocks done again', async (t) => {
-  const FIXED = 1_700_000_000_000;
-  t.mock.timers.enable({ apis: ['Date'], now: FIXED });
+test('a snapshot past the resync bound keeps holding and requests a replay', async () => {
   await listening;
-  const { module, paneId } = await loadRuntime();
-  const ttl = module.JOBS_SNAPSHOT_TTL_MS;
-  assert.equal(typeof ttl, 'number');
-  assert.ok(ttl >= 30000 && ttl <= 300000, `the staleness bound stays in the sane band (saw ${ttl})`);
+  const previousTtl = process.env.GENTLE_HERDR_JOBS_TTL_MS;
+  process.env.GENTLE_HERDR_JOBS_TTL_MS = '400';
+  try {
+    const { module, paneId } = await loadRuntime();
+    assert.equal(module.JOBS_SNAPSHOT_TTL_MS, 300000, 'the re-sync bound stays at five minutes by default');
 
-  const h = harness();
-  module.default(h.pi);
-  const moshiBefore = moshiFrames.length;
-  h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1')]));
+    const h = harness();
+    module.default(h.pi);
+    h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1')]));
 
-  const settledAt = await startAndSettle(h, paneId);
-  await settle(400);
-  assert.deepEqual(doneValuesFrom(paneId, settledAt), [], 'a fresh snapshot holds the finish');
+    const settledAt = await startAndSettle(h, paneId);
+    await settle(400);
+    assert.deepEqual(doneValuesFrom(paneId, settledAt), [], 'a fresh snapshot holds the finish');
+    const replaysBefore = h.emitted.filter((e) => e.kind === 'gentle-pi:herdr-desktop:tasks-request').length;
 
-  // The job emits nothing between start and exit, so nothing refreshes the
-  // snapshot: past its bound it stops counting and the finish is released.
-  const from = cursor(paneId);
-  t.mock.timers.tick(ttl + 1000);
-  h.fire('agent_settled', {}, ctx({ idle: true }));
-  const minted = await waitFrom(paneId, from, (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string');
-  assert.ok(minted, 'a stale snapshot is zero jobs, so the finish is minted');
-  assert.equal(minted.params.tokens[ORCHESTRATING_TOKEN], null, 'and the stale gentle wait is cleared');
-  await settle(700);
-  assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish notification');
+    // A long silent job emits nothing: past the bound the producer asks Gentle
+    // Shell for an authoritative replay and keeps holding the finish.
+    const from = cursor(paneId);
+    await settle(700);
+    h.fire('agent_settled', {}, ctx({ idle: true }));
+    await settle(500);
+    assert.deepEqual(
+      doneValuesFrom(paneId, from),
+      [],
+      'a snapshot older than the bound still describes a running job: no finish',
+    );
+    const replays = h.emitted.filter((e) => e.kind === 'gentle-pi:herdr-desktop:tasks-request');
+    assert.ok(
+      replays.length > replaysBefore,
+      'past the re-sync bound the producer requests a running-jobs replay',
+    );
+    assert.deepEqual(replays.at(-1).payload, { sessionId: 'sess-1' });
+
+    // Only the authoritative empty snapshot releases the finish.
+    const releasedFrom = cursor(paneId);
+    h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', []));
+    const minted = await waitFrom(paneId, releasedFrom, (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string');
+    assert.ok(minted, 'an explicit empty replay releases the finish');
+    await settle(700);
+  } finally {
+    if (previousTtl === undefined) delete process.env.GENTLE_HERDR_JOBS_TTL_MS;
+    else process.env.GENTLE_HERDR_JOBS_TTL_MS = previousTtl;
+  }
 });
 
 test('a snapshot owned by another session is ignored', async () => {
@@ -810,7 +793,6 @@ test('a finished-tail job is never pending work, whatever its terminal status', 
     const { module, paneId } = await loadRuntime();
     const h = harness();
     module.default(h.pi);
-    const moshiBefore = moshiFrames.length;
     h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [finishedJob('job-1', status)]));
 
     const from = await startAndSettle(h, paneId);
@@ -826,7 +808,6 @@ test('a finished-tail job is never pending work, whatever its terminal status', 
       `${status}: the row leaves the pink generic gentle wait on the same beat`,
     );
     await settle(400);
-    assert.equal(finishesFrom(moshiBefore).length, 1, `${status}: exactly one finish notification`);
   }
 });
 
@@ -835,7 +816,6 @@ test('a live job next to a finished tail holds the row, then releases it', async
   const { module, paneId } = await loadRuntime();
   const h = harness();
   module.default(h.pi);
-  const moshiBefore = moshiFrames.length;
   // The live job carries no `status` at all (an older publisher shape): it
   // still counts as pending work.
   h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-live'), finishedJob('job-done')]));
@@ -849,7 +829,6 @@ test('a live job next to a finished tail holds the row, then releases it', async
   assert.ok(held, 'a live job keeps the row on the pink generic gentle');
   assert.equal(held.params.tokens[DONE_TOKEN], null, 'and holds the finish');
   await settle(400);
-  assert.equal(finishesFrom(moshiBefore).length, 0, 'no finish while one job still runs');
 
   const freedFrom = cursor(paneId);
   h.fireBus(
@@ -864,7 +843,6 @@ test('a live job next to a finished tail holds the row, then releases it', async
   assert.ok(minted, 'a snapshot of finished tails alone releases the finish');
   assert.equal(minted.params.tokens[ORCHESTRATING_TOKEN], null, 'and clears the gentle wait');
   await settle(400);
-  assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish notification');
 });
 
 // --- S2/S3/S4/S5: the reported defect --------------------------------------
@@ -880,7 +858,6 @@ test('S2/S4: a live job holds the native terminal report, then both settle once'
   const { module, paneId } = await loadRuntime();
   const h = harness();
   module.default(h.pi);
-  const moshiBefore = moshiFrames.length;
   h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1')]));
 
   const from = await startAndSettle(h, paneId);
@@ -899,7 +876,6 @@ test('S2/S4: a live job holds the native terminal report, then both settle once'
     );
   }
   assert.deepEqual(doneValuesFrom(paneId, from), [], 'and no done mint while the job runs');
-  assert.equal(finishesFrom(moshiBefore).length, 0, 'hence no finish notification');
 
   // The job exits: the display and the native state reach the terminal edge
   // together, exactly once.
@@ -925,12 +901,11 @@ test('S2/S4: a live job holds the native terminal report, then both settle once'
   );
   const expiries = new Set(doneValuesFrom(paneId, freedFrom).map((token) => token.split(':')[1]));
   assert.equal(expiries.size, 1, 'one real finish, one minted hold');
-  assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish notification');
 });
 
-// S4 fail-OPEN: the snapshot is an edge-emitted hint, so a stale one counts as
-// zero jobs and may never keep the pane off its terminal state.
-test('S4: a stale job snapshot never holds the native terminal report', async () => {
+// S6: a long job past the re-sync bound keeps the native terminal report away
+// and asks Gentle Shell for a replay instead of failing open.
+test('a long job past the re-sync bound never holds the native terminal report open', async () => {
   await listening;
   const previousTtl = process.env.GENTLE_HERDR_JOBS_TTL_MS;
   process.env.GENTLE_HERDR_JOBS_TTL_MS = '2000';
@@ -938,7 +913,6 @@ test('S4: a stale job snapshot never holds the native terminal report', async ()
     const { module, paneId } = await loadRuntime();
     const h = harness();
     module.default(h.pi);
-    const moshiBefore = moshiFrames.length;
     h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1')]));
 
     const from = await startAndSettle(h, paneId);
@@ -946,18 +920,32 @@ test('S4: a stale job snapshot never holds the native terminal report', async ()
     assert.deepEqual(
       nativeStatesFrom(paneId, from).filter((state) => state === 'idle'),
       [],
-      'a fresh snapshot holds the terminal report across the settle edge',
+      'the live snapshot holds the terminal report across the settle edge',
     );
 
-    // No bus event ever refreshes it: past the bound it is zero jobs, and the
-    // expiry beat lands the real finish on its own.
+    // No bus event ever refreshes it: past the bound a replay is requested and
+    // the job still holds the native terminal report.
+    await settle(2300);
+    assert.ok(
+      h.emitted.some((e) => e.kind === 'gentle-pi:herdr-desktop:tasks-request'),
+      'past the re-sync bound the producer requests a running-jobs replay',
+    );
+    assert.deepEqual(
+      nativeStatesFrom(paneId, from).filter((state) => state === 'idle'),
+      [],
+      'a long job never reaches idle on staleness alone',
+    );
+    assert.deepEqual(doneValuesFrom(paneId, from), [], 'and never mints done');
+
+    // The authoritative empty reply lands the real finish on its own.
     const releasedFrom = cursor(paneId);
+    h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', []));
     const idle = await waitFrom(
       paneId,
       releasedFrom,
       (f) => f?.method === 'pane.report_agent' && f.params?.state === 'idle',
     );
-    assert.ok(idle, 'a stale snapshot settles normally');
+    assert.ok(idle, 'the explicit empty replay settles normally');
     const minted = await waitFrom(
       paneId,
       releasedFrom,
@@ -965,7 +953,6 @@ test('S4: a stale job snapshot never holds the native terminal report', async ()
     );
     assert.ok(minted, 'and mints done on the same beat');
     await settle(400);
-    assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish notification');
   } finally {
     if (previousTtl === undefined) delete process.env.GENTLE_HERDR_JOBS_TTL_MS;
     else process.env.GENTLE_HERDR_JOBS_TTL_MS = previousTtl;
@@ -1094,7 +1081,6 @@ test('S11: two in-flight launches gate the terminal state and render `explorer (
   const { module, paneId } = await loadRuntime();
   const h = harness();
   module.default(h.pi);
-  const moshiBefore = moshiFrames.length;
   h.fire('session_start', { reason: 'startup' }, ctx());
   await settle(250);
   h.fire('agent_start', {}, ctx({ idle: false }));
@@ -1145,7 +1131,6 @@ test('S11: two in-flight launches gate the terminal state and render `explorer (
   await settle(500);
   assert.equal(nativeStatesFrom(paneId, 0).at(-1), 'working', 'never a terminal native status');
   assert.deepEqual(doneValuesFrom(paneId, from), [], 'never a done mint');
-  assert.equal(finishesFrom(moshiBefore).length, 0, 'never a finish envelope');
   // Drop the hold's expiry beat with the session: a live timer would publish
   // into a later test.
   h.fire('session_shutdown', {}, ctx());
@@ -1164,7 +1149,6 @@ test('S12: the settle-time hold expiry lands native idle and exactly one done', 
     const { module, paneId } = await loadRuntime();
     const h = harness();
     module.default(h.pi);
-    const moshiBefore = moshiFrames.length;
     h.fire('session_start', { reason: 'startup' }, ctx());
     await settle(250);
     h.fire('agent_start', {}, ctx({ idle: false }));
@@ -1213,7 +1197,6 @@ test('S12: the settle-time hold expiry lands native idle and exactly one done', 
     );
     const expiries = new Set(doneValuesFrom(paneId, from).map((token) => token.split(':')[1]));
     assert.equal(expiries.size, 1, 'exactly one done mint');
-    assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish envelope, no double notification');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1234,7 +1217,6 @@ test('S12: a launch result inside the hold releases it on its own beat', async (
     const { module, paneId } = await loadRuntime();
     const h = harness();
     module.default(h.pi);
-    const moshiBefore = moshiFrames.length;
     h.fire('session_start', { reason: 'startup' }, ctx());
     await settle(250);
     h.fire('agent_start', {}, ctx({ idle: false }));
@@ -1278,7 +1260,6 @@ test('S12: a launch result inside the hold releases it on its own beat', async (
     );
     const expiries = new Set(doneValuesFrom(paneId, releaseFrom).map((token) => token.split(':')[1]));
     assert.equal(expiries.size, 1, 'exactly one done mint');
-    assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish envelope');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1307,14 +1288,12 @@ test('S3/S12: one result cannot release another pending launch', async () => {
     }
     await settle(200);
     const from = cursor(paneId);
-    const phoneFrom = moshiFrames.length;
     h.fire('agent_settled', {}, ctx({ idle: true }));
     await settle(300);
     h.fire('tool_result', { toolName: 'subagent_run', toolCallId: 'a', isError: true });
     await settle(700);
     assert.deepEqual(nativeStatesFrom(paneId, from).filter((s) => s === 'idle'), []);
     assert.deepEqual(doneValuesFrom(paneId, from), []);
-    assert.equal(finishesFrom(phoneFrom).length, 0);
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1342,7 +1321,6 @@ test('S12: the last pending result releases the hold once', async () => {
     }
     await settle(200);
     const from = cursor(paneId);
-    const phoneFrom = moshiFrames.length;
     h.fire('agent_settled', {}, ctx({ idle: true }));
     await settle(300);
     h.fire('tool_result', { toolName: 'subagent_run', toolCallId: 'a', isError: true });
@@ -1353,7 +1331,6 @@ test('S12: the last pending result releases the hold once', async () => {
       'the first result leaves the hold standing on the second launch',
     );
     assert.deepEqual(doneValuesFrom(paneId, from), [], 'and mints no done');
-    assert.equal(finishesFrom(phoneFrom).length, 0, 'and announces no finish');
 
     const releaseFrom = cursor(paneId);
     h.fire('tool_result', { toolName: 'subagent_run', toolCallId: 'b', isError: true });
@@ -1379,7 +1356,6 @@ test('S12: the last pending result releases the hold once', async () => {
     );
     const expiries = new Set(doneValuesFrom(paneId, from).map((token) => token.split(':')[1]));
     assert.equal(expiries.size, 1, 'exactly one done mint');
-    assert.equal(finishesFrom(phoneFrom).length, 1, 'exactly one finish envelope');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1407,7 +1383,6 @@ test('S12: an unresolved launch keeps the hold until its own expiry', async () =
     }
     await settle(200);
     const from = cursor(paneId);
-    const phoneFrom = moshiFrames.length;
     h.fire('agent_settled', {}, ctx({ idle: true }));
     await settle(300);
     h.fire('tool_result', { toolName: 'subagent_run', toolCallId: 'a', isError: true });
@@ -1434,7 +1409,6 @@ test('S12: an unresolved launch keeps the hold until its own expiry', async () =
     );
     const expiries = new Set(doneValuesFrom(paneId, from).map((token) => token.split(':')[1]));
     assert.equal(expiries.size, 1, 'exactly one done mint');
-    assert.equal(finishesFrom(phoneFrom).length, 1, 'exactly one finish envelope');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1466,7 +1440,6 @@ test('S12: a duplicate settle cannot release the hold on an unresolved launch', 
     });
     await settle(200);
     const from = cursor(paneId);
-    const phoneFrom = moshiFrames.length;
     h.fire('agent_settled', {}, ctx({ idle: true }));
     await settle(300);
     h.fire('agent_settled', {}, ctx({ idle: true }));
@@ -1477,7 +1450,6 @@ test('S12: a duplicate settle cannot release the hold on an unresolved launch', 
       'a redundant settle cannot land native idle while the launch is unresolved',
     );
     assert.deepEqual(doneValuesFrom(paneId, from), [], 'and mints no done');
-    assert.equal(finishesFrom(phoneFrom).length, 0, 'and announces no finish');
 
     const idle = await waitFrom(
       paneId,
@@ -1494,7 +1466,6 @@ test('S12: a duplicate settle cannot release the hold on an unresolved launch', 
     );
     const expiries = new Set(doneValuesFrom(paneId, from).map((token) => token.split(':')[1]));
     assert.equal(expiries.size, 1, 'exactly one done mint');
-    assert.equal(finishesFrom(phoneFrom).length, 1, 'exactly one finish envelope');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1524,7 +1495,6 @@ test('S12: a duplicate settle keeps the last-launch release authority', async ()
     });
     await settle(200);
     const from = cursor(paneId);
-    const phoneFrom = moshiFrames.length;
     h.fire('agent_settled', {}, ctx({ idle: true }));
     await settle(300);
     h.fire('agent_settled', {}, ctx({ idle: true }));
@@ -1555,7 +1525,6 @@ test('S12: a duplicate settle keeps the last-launch release authority', async ()
     );
     const expiries = new Set(doneValuesFrom(paneId, from).map((token) => token.split(':')[1]));
     assert.equal(expiries.size, 1, 'exactly one done mint');
-    assert.equal(finishesFrom(phoneFrom).length, 1, 'exactly one finish envelope');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1584,7 +1553,6 @@ test('S12: repeated settles keep the hold on one unresolved launch', async () =>
     });
     await settle(200);
     const from = cursor(paneId);
-    const phoneFrom = moshiFrames.length;
     for (let i = 0; i < 4; i += 1) {
       h.fire('agent_settled', {}, ctx({ idle: true }));
       await settle(200);
@@ -1596,7 +1564,6 @@ test('S12: repeated settles keep the hold on one unresolved launch', async () =>
       'four settles never land native idle on an unresolved launch',
     );
     assert.deepEqual(doneValuesFrom(paneId, from), [], 'and mint no done');
-    assert.equal(finishesFrom(phoneFrom).length, 0, 'and announce no finish');
 
     const idle = await waitFrom(
       paneId,
@@ -1613,7 +1580,6 @@ test('S12: repeated settles keep the hold on one unresolved launch', async () =>
     );
     const expiries = new Set(doneValuesFrom(paneId, from).map((token) => token.split(':')[1]));
     assert.equal(expiries.size, 1, 'exactly one done mint');
-    assert.equal(finishesFrom(phoneFrom).length, 1, 'exactly one finish envelope');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1644,7 +1610,6 @@ test('S12: a re-settle unions the still-unresolved launches it carries', async (
     });
     await settle(200);
     const from = cursor(paneId);
-    const phoneFrom = moshiFrames.length;
     h.fire('agent_settled', {}, ctx({ idle: true }));
     await settle(600);
     // A second launch starts and the principal settles again: the new hold
@@ -1662,7 +1627,6 @@ test('S12: a re-settle unions the still-unresolved launches it carries', async (
       'the extended hold stays non-terminal with both launches unresolved',
     );
     assert.deepEqual(doneValuesFrom(paneId, from), [], 'and mints no done');
-    assert.equal(finishesFrom(phoneFrom).length, 0, 'and announces no finish');
 
     // Only the newer launch resolves: 'a' is still owed, so nothing terminal
     // may land and nothing may be announced.
@@ -1674,7 +1638,6 @@ test('S12: a re-settle unions the still-unresolved launches it carries', async (
       'resolving the newer launch cannot release the older unresolved one',
     );
     assert.deepEqual(doneValuesFrom(paneId, from), [], 'and still mints no done');
-    assert.equal(finishesFrom(phoneFrom).length, 0, 'and still announces no finish');
 
     // The last owed launch resolves: the terminal state lands once.
     h.fire('tool_result', { toolName: 'subagent_run', toolCallId: 'a', isError: true });
@@ -1693,7 +1656,6 @@ test('S12: a re-settle unions the still-unresolved launches it carries', async (
     );
     const expiries = new Set(doneValuesFrom(paneId, from).map((token) => token.split(':')[1]));
     assert.equal(expiries.size, 1, 'exactly one done mint');
-    assert.equal(finishesFrom(phoneFrom).length, 1, 'exactly one finish envelope');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previous === undefined) delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
@@ -1738,7 +1700,7 @@ test('S12: the settle-hold deadline extends only for new launches, within the ce
   );
 });
 
-test('a job whose exit snapshot never arrives still releases the finish at the TTL', async () => {
+test('a job whose exit snapshot never arrives requests a replay at the bound, never mints done', async () => {
   await listening;
   const previousTtl = process.env.GENTLE_HERDR_JOBS_TTL_MS;
   process.env.GENTLE_HERDR_JOBS_TTL_MS = '1500';
@@ -1746,7 +1708,6 @@ test('a job whose exit snapshot never arrives still releases the finish at the T
     const { module, paneId } = await loadRuntime();
     const h = harness();
     module.default(h.pi);
-    const moshiBefore = moshiFrames.length;
     h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1')]));
 
     const from = await startAndSettle(h, paneId);
@@ -1757,29 +1718,38 @@ test('a job whose exit snapshot never arrives still releases the finish at the T
       'a fresh job holds the finish: the beat it painted reports no done token',
     );
 
-    // No further bus event ever arrives. Only the freshness bound can release
-    // the settle it is holding, and nothing else programs that beat.
+    // No further bus event arrives: the resync timer requests a replay and
+    // still holds the session non-terminal.
+    await settle(1900);
+    assert.ok(
+      h.emitted.some((e) => e.kind === 'gentle-pi:herdr-desktop:tasks-request'),
+      'the bound requests an authoritative replay',
+    );
+    assert.deepEqual(doneValuesFrom(paneId, from), [], 'the missed exit never mints done on staleness');
+    assert.ok(
+      nativeStatesFrom(paneId, 0).includes('working'),
+      'the native working state stays while the replay is unanswered',
+    );
+    assert.deepEqual(
+      nativeStatesFrom(paneId, from).filter((state) => state === 'idle'),
+      [],
+      'and no terminal native report lands on staleness alone',
+    );
+
+    // The job-settled edge releases that job without waiting for a full snapshot.
     const releasedFrom = cursor(paneId);
+    h.fireBus('gentle-pi:herdr-desktop:job-settled', {
+      sessionId: 'sess-1',
+      job: { id: 'job-1', kind: 'command', startedAt: Date.now(), status: 'exited', endedAt: Date.now(), exitCode: 0 },
+    });
     const minted = await waitFrom(
       paneId,
       releasedFrom,
       (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string',
     );
-    assert.ok(
-      minted,
-      'the snapshot going stale publishes a beat of its own, and that beat mints the finish',
-    );
-    assert.equal(
-      minted.params.tokens[ORCHESTRATING_TOKEN],
-      null,
-      'the same beat drops the gentle wait, so the row reads done',
-    );
+    assert.ok(minted, 'the job-settled edge releases the finish');
+    assert.equal(minted.params.tokens[ORCHESTRATING_TOKEN], null, 'and clears the gentle wait');
     await settle(400);
-    assert.equal(
-      finishesFrom(moshiBefore).length,
-      1,
-      'the expiry beat is enough for the channel-on finish notification: exactly one',
-    );
     assert.ok(
       nativeStatesFrom(paneId, from).includes('idle'),
       'the native Working -> Idle edge still lands on its own',
@@ -1824,59 +1794,104 @@ test('the exiting snapshot mints done on the spot, never waiting for the TTL', a
   }
 });
 
-test('a new live snapshot after the expiry mints a second finish, once', async () => {
+test('a new live snapshot after a finish mints a second finish, once', async () => {
   await listening;
-  const previousTtl = process.env.GENTLE_HERDR_JOBS_TTL_MS;
-  process.env.GENTLE_HERDR_JOBS_TTL_MS = '1200';
-  try {
-    const { module, paneId } = await loadRuntime();
-    const h = harness();
-    module.default(h.pi);
-    h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1')]));
+  const { module, paneId } = await loadRuntime();
+  const h = harness();
+  module.default(h.pi);
+  h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-1')]));
 
-    const from = await startAndSettle(h, paneId);
-    const first = await waitFrom(
-      paneId,
-      from,
-      (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string',
-    );
-    assert.ok(first, 'the first expiry releases the finish');
-    const firstExpiry = first.params.tokens[DONE_TOKEN].split(':')[1];
-    await settle(300);
-    assert.deepEqual(
-      doneValuesFrom(paneId, from).map((token) => token.split(':')[1]),
-      [firstExpiry],
-      'the hold republishes one expiry, never a second mint',
-    );
+  const from = await startAndSettle(h, paneId);
+  await settle(350);
+  assert.deepEqual(doneValuesFrom(paneId, from), [], 'the first live job holds the finish');
 
-    // A new live snapshot is activity again: the row returns to `gentle` and
-    // the finish it will hold is a genuinely new edge.
-    const backFrom = cursor(paneId);
-    h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-2')]));
-    const back = await waitFrom(
-      paneId,
-      backFrom,
-      (f) => typeof (f?.params?.tokens ?? {})[ORCHESTRATING_TOKEN] === 'string',
-    );
-    assert.ok(back, 'a new live job returns the row to the gentle wait');
-    assert.equal(back.params.tokens[DONE_TOKEN], null, 'and clears the finished row');
+  const firstFrom = cursor(paneId);
+  h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', []));
+  const first = await waitFrom(
+    paneId,
+    firstFrom,
+    (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string',
+  );
+  assert.ok(first, 'the empty snapshot releases the finish');
+  const firstExpiry = first.params.tokens[DONE_TOKEN].split(':')[1];
+  await settle(300);
+  assert.deepEqual(
+    doneValuesFrom(paneId, firstFrom).map((token) => token.split(':')[1]),
+    [firstExpiry],
+    'the hold republishes one expiry, never a second mint',
+  );
 
-    const secondFrom = cursor(paneId);
-    const second = await waitFrom(
-      paneId,
-      secondFrom,
-      (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string',
-    );
-    assert.ok(second, 'the new snapshot is its own expiry: the finish returns at its bound');
-    assert.notEqual(
-      second.params.tokens[DONE_TOKEN].split(':')[1],
-      firstExpiry,
-      'a new finish is a new hold, not the old one replayed',
-    );
-  } finally {
-    if (previousTtl === undefined) delete process.env.GENTLE_HERDR_JOBS_TTL_MS;
-    else process.env.GENTLE_HERDR_JOBS_TTL_MS = previousTtl;
-  }
+  // A new live snapshot is activity again: the row returns to `gentle` and
+  // the finish it will hold is a genuinely new edge.
+  const backFrom = cursor(paneId);
+  h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', [job('job-2')]));
+  const back = await waitFrom(
+    paneId,
+    backFrom,
+    (f) => typeof (f?.params?.tokens ?? {})[ORCHESTRATING_TOKEN] === 'string',
+  );
+  assert.ok(back, 'a new live job returns the row to the gentle wait');
+  assert.equal(back.params.tokens[DONE_TOKEN], null, 'and clears the finished row');
+
+  const secondFrom = cursor(paneId);
+  h.fireBus(JOBS_EVENT, jobsSnapshot('sess-1', []));
+  const second = await waitFrom(
+    paneId,
+    secondFrom,
+    (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string',
+  );
+  assert.ok(second, 'the clearing snapshot mints the new finish');
+  assert.notEqual(
+    second.params.tokens[DONE_TOKEN].split(':')[1],
+    firstExpiry,
+    'a new finish is a new hold, not the old one replayed',
+  );
+});
+
+test('session_start requests a replay of running jobs', async () => {
+  await listening;
+  const { module, paneId } = await loadRuntime();
+  const h = harness();
+  module.default(h.pi);
+  h.fire('session_start', { reason: 'startup' }, ctx());
+  await settle(250);
+  const replays = h.emitted.filter((e) => e.kind === 'gentle-pi:herdr-desktop:tasks-request');
+  assert.ok(replays.length >= 1, 'session_start asks Gentle Shell for the running-job snapshot');
+  assert.deepEqual(replays.at(-1).payload, { sessionId: 'sess-1' });
+  assert.ok(paneId);
+});
+
+test('a desktop jobs replay holds the row and job-settled releases that job', async () => {
+  await listening;
+  const { module, paneId } = await loadRuntime();
+  const h = harness();
+  module.default(h.pi);
+  h.fire('session_start', { reason: 'startup' }, ctx());
+  await settle(250);
+  h.fireBus('gentle-pi:herdr-desktop:jobs', jobsSnapshot('sess-1', [job('job-1')]));
+  h.fire('agent_start', {}, ctx({ idle: false }));
+  await settle(300);
+  const from = cursor(paneId);
+  h.fire('agent_settled', {}, ctx({ idle: true }));
+  const held = await waitFrom(
+    paneId,
+    from,
+    (f) => typeof (f?.params?.tokens ?? {})[ORCHESTRATING_TOKEN] === 'string',
+  );
+  assert.ok(held, 'the replay snapshot holds the settled session on gentle');
+  assert.equal(held.params.tokens[DONE_TOKEN], null, 'and holds the finish');
+
+  const releasedFrom = cursor(paneId);
+  h.fireBus('gentle-pi:herdr-desktop:job-settled', {
+    sessionId: 'sess-1',
+    job: { id: 'job-1', kind: 'command', startedAt: Date.now(), status: 'stopped', endedAt: Date.now(), exitCode: null },
+  });
+  const minted = await waitFrom(
+    paneId,
+    releasedFrom,
+    (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string',
+  );
+  assert.ok(minted, 'the settled edge releases the last job and mints done');
 });
 
 test('shutdown drops the pending expiry instead of leaving an orphan beat', async () => {
@@ -1908,12 +1923,11 @@ test('shutdown drops the pending expiry instead of leaving an orphan beat', asyn
   }
 });
 
-test('the settle edge mints the finish token and notifies exactly once', async () => {
+test('the settle edge mints the finish token exactly once', async () => {
   await listening;
   const { module, paneId } = await loadRuntime();
   const h = harness();
   module.default(h.pi);
-  const moshiBefore = moshiFrames.length;
 
   const from = await startAndSettle(h, paneId);
   const minted = await waitFrom(paneId, from, (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string');
@@ -1926,7 +1940,6 @@ test('the settle edge mints the finish token and notifies exactly once', async (
   assert.ok(expiry <= Date.now() + 900000 + 1000, 'the hold defaults to the 15 min unseen cap');
 
   await settle(700);
-  assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish notification for one finish');
 
   // A repeated settle neither re-mints (the expiry is never refreshed, so the
   // hold cannot be extended) nor re-notifies.
@@ -1939,7 +1952,6 @@ test('the settle edge mints the finish token and notifies exactly once', async (
     held.every((token) => Number(token.split(':')[1]) === expiry),
     'the published expiry never moves while the hold is live',
   );
-  assert.equal(finishesFrom(moshiBefore).length, 1, 'a settled session never re-notifies');
 });
 
 test('the settle-time hold is overridable and its own clock never moves', async () => {
@@ -1980,7 +1992,6 @@ test('a never-viewed finish recedes at the unseen cap, not at the old 5 s hold',
     const { module, paneId } = await loadRuntime();
     const h = harness();
     module.default(h.pi);
-    const moshiBefore = moshiFrames.length;
 
     const from = await startAndSettle(h, paneId);
     const minted = await waitFrom(paneId, from, (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string');
@@ -2000,7 +2011,6 @@ test('a never-viewed finish recedes at the unseen cap, not at the old 5 s hold',
       after.some((f) => (f?.params?.tokens ?? {})[DONE_TOKEN] === null),
       'the cap expiry republishes a clear instead of a stale done',
     );
-    assert.equal(finishesFrom(moshiBefore).length, 1, 'the cap never re-notifies the finish');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previousBeat === undefined) delete process.env.GENTLE_HERDR_BEAT_MS;
@@ -2013,7 +2023,7 @@ test('a never-viewed finish recedes at the unseen cap, not at the old 5 s hold',
 // T3/S6/S9: a real finish holds `done` far past the old 5 s hold (the expiry is
 // the unseen cap), the expiry is never refreshed, and the finish envelope is
 // emitted exactly once. A second beat must never create a second notification.
-test('a held finish stays done past the old 5 s hold with exactly one notification', async () => {
+test('a held finish stays done past the old 5 s hold with one stable expiry', async () => {
   await listening;
   const previousBeat = process.env.GENTLE_HERDR_BEAT_MS;
   process.env.GENTLE_HERDR_BEAT_MS = '300';
@@ -2021,7 +2031,6 @@ test('a held finish stays done past the old 5 s hold with exactly one notificati
     const { module, paneId } = await loadRuntime();
     const h = harness();
     module.default(h.pi);
-    const moshiBefore = moshiFrames.length;
 
     const from = await startAndSettle(h, paneId);
     const minted = await waitFrom(paneId, from, (f) => typeof (f?.params?.tokens ?? {})[DONE_TOKEN] === 'string');
@@ -2036,7 +2045,6 @@ test('a held finish stays done past the old 5 s hold with exactly one notificati
       values.every((value) => Number(value.split(':')[1]) === expiry),
       'the expiry never moves: the hold is never refreshed',
     );
-    assert.equal(finishesFrom(moshiBefore).length, 1, 'exactly one finish envelope, no second notification');
     h.fire('session_shutdown', {}, ctx());
   } finally {
     if (previousBeat === undefined) delete process.env.GENTLE_HERDR_BEAT_MS;
@@ -2153,7 +2161,7 @@ test('independent S12: duplicate does not extend deadline, continue launch', asy
   h.fire('session_start', {}, ctx()); await settle(200);
   h.fire('agent_start', {}, ctx({idle:false})); await settle(200);
   h.fire('tool_call', {toolName:'subagent_continue', toolCallId:'a', input:{task_id:'t'}}); await settle(200);
-  const from = cursor(paneId), phone = moshiFrames.length, start = Date.now();
+  const from = cursor(paneId), start = Date.now();
   h.fire('agent_settled', {}, ctx()); await settle(600);
   h.fire('agent_settled', {}, ctx());
   const idle = await waitFrom(paneId, from, f => f?.method === 'pane.report_agent' && f.params?.state === 'idle', 850);
@@ -2161,7 +2169,6 @@ test('independent S12: duplicate does not extend deadline, continue launch', asy
   assert.ok(Date.now()-start < 1700, 'deadline did not move to 1800ms');
   await settle(100);
   assert.equal(new Set(doneValuesFrom(paneId,from)).size,1);
-  assert.equal(finishesFrom(phone).length,1);
   h.fire('session_shutdown', {}, ctx()); delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
 });
 
@@ -2173,7 +2180,7 @@ test('independent S12: new continue extends original deadline but old run still 
   h.fire('session_start', {}, ctx()); await settle(200);
   h.fire('agent_start', {}, ctx({idle:false})); await settle(200);
   h.fire('tool_call', {toolName:'subagent_run', toolCallId:'a', input:{agent:'gentle-ai-worker'}}); await settle(200);
-  const from = cursor(paneId), phone = moshiFrames.length;
+  const from = cursor(paneId);
   h.fire('agent_settled', {}, ctx()); await settle(700);
   h.fire('tool_call', {toolName:'subagent_continue', toolCallId:'b', input:{task_id:'t'}});
   h.fire('agent_settled', {}, ctx());
@@ -2181,13 +2188,11 @@ test('independent S12: new continue extends original deadline but old run still 
   await settle(650);
   assert.deepEqual(nativeStatesFrom(paneId,from).filter(s=>s==='idle'), []);
   assert.deepEqual(doneValuesFrom(paneId,from), []);
-  assert.equal(finishesFrom(phone).length,0);
   h.fire('tool_result', {toolName:'subagent_run', toolCallId:'a', isError:true});
   const idle = await waitFrom(paneId,from,f=>f?.method==='pane.report_agent' && f.params?.state==='idle', 1000);
   assert.ok(idle); await settle(150);
   assert.equal(nativeStatesFrom(paneId,from).filter(s=>s==='idle').length,1);
   assert.equal(new Set(doneValuesFrom(paneId,from)).size,1);
-  assert.equal(finishesFrom(phone).length,1);
   h.fire('session_shutdown', {}, ctx()); delete process.env.GENTLE_HERDR_DONE_HOLD_MS;
 });
 

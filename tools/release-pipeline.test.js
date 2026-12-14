@@ -126,8 +126,7 @@ function goodPackJson() {
     files: [
       { path: 'package.json' },
       { path: 'extensions/gentle-herdr-state.ts' },
-      { path: 'bin/gentle-sidebar.js' },
-      { path: 'lib/gentle-sidebar.js' },
+      { path: 'lib/perf-trace.js' },
     ],
   }]);
 }
@@ -152,7 +151,7 @@ function missingExtPackJson() {
     name: 'mock',
     version: '0.2.0',
     filename: 'mock-0.2.0.tgz',
-    files: [{ path: 'package.json' }, { path: 'bin/gentle-sidebar.js' }],
+    files: [{ path: 'package.json' }, { path: 'lib/perf-trace.js' }],
   }]);
 }
 
@@ -281,7 +280,6 @@ describe('installer removal (S1)', () => {
       '.github/workflows/ci.yml',
       'README.md',
       'DESIGN.md',
-      'docs/sidebar-control.md',
       'herdr-plugin/herdr-plugin.toml',
       'herdr-plugin/lib/gentle-diagnostics.js',
     ];

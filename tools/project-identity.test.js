@@ -132,13 +132,12 @@ describe('project identity rename (S15/T9)', () => {
     );
   });
 
-  it('the README documents the surviving command surface with no new prefix', () => {
-    // The customize/odd/issues/warp verbs were removed with their features;
-    // bin/gentle-sidebar.js is the one command left, and the rename
-    // introduced no `herdr-gentle-shell:` prefix.
+  it('the README documents only the surviving state surface with no removed command', () => {
     const readme = read('README.md');
-    assert.ok(readme.includes('bin/gentle-sidebar.js'));
+    assert.ok(readme.includes('herdr plugin action invoke configure'));
     assert.ok(!readme.includes('herdr-gentle-shell:'));
+    assert.ok(!readme.includes('herdr-gentle:customize'));
+    assert.ok(!readme.includes('bin/gentle-sidebar.js'));
   });
 
   it('the README keeps the on-disk managed marker text unchanged', () => {

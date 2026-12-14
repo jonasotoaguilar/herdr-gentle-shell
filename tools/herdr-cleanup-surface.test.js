@@ -2,16 +2,14 @@
 // Surviving surface of the Herdr package after the plugin-tools / worktree /
 // warp / ODD / issues removal (odd/tasks/split-odd-worktree.md S1, S3).
 //
-// What must survive: the Herdr/Pi integration (the producer sidecar, its
-// token contract, the Herdr runtime plugin under herdr-plugin/), the Moshi
-// notification channel, and the `/herdr-gentle:customize` command restored
-// with its two local switches (sidebar agent rows, Moshi notifications). What
-// must be gone: the worktree tools extension, its libraries, its commands and
-// its documentation, plus the removed `Plugin tools` provider slot those
-// switches used to hang off. These assertions read the shipped artifacts the
-// installer and Pi consume, so a leftover file, a dangling manifest entry, or
-// a document that still teaches a removed command fails here instead of after
-// an install.
+// What must survive: the Herdr sidebar state integration only (the producer
+// sidecar, its token contract, the Herdr runtime plugin under herdr-plugin/).
+// What must be gone: the Herdr panel opener, customize panel/bridge/command,
+// Moshi integration, sidebar/theme switches, worktree/ODD/issues tools, their
+// libraries, commands and documentation. These assertions read the shipped
+// artifacts the installer and Pi consume, so a leftover file, a dangling
+// manifest entry, or a document that still teaches a removed surface fails
+// here instead of after an install.
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -20,11 +18,8 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
 
-// The package ships the Herdr state producer and the theme sync follower.
-const DECLARED_EXTENSIONS = [
-  './extensions/gentle-herdr-state.ts',
-  './extensions/herdr-theme-sync.ts',
-];
+// The package ships only the Herdr state producer.
+const DECLARED_EXTENSIONS = ['./extensions/gentle-herdr-state.ts'];
 const EXTENSION = path.join(ROOT, 'extensions', 'gentle-herdr-state.ts');
 
 function read(rel) {
@@ -65,19 +60,28 @@ const REMOVED_LIB_FAMILIES = [
   'worktree-registry.js',
   'worktree-symlinks.js',
   'worktree-warp-sessions.js',
+  'customize-panel.js',
+  'customize-rows.js',
+  'gentle-sidebar.js',
+  'herdr-session-open.js',
+  'herdr-theme-apply.js',
+  'herdr-theme-config.js',
+  'pi-extension-exclusion.js',
+  'theme-projection.js',
+  'theme-store.js',
 ];
 
 describe('package manifest', () => {
-  test('declares the state sidecar and the theme sync as Pi extensions', () => {
+  test('declares only the state sidecar as Pi extension', () => {
     const pkg = JSON.parse(read('package.json'));
     assert.deepEqual(pkg.pi.extensions, DECLARED_EXTENSIONS);
   });
 
-  test('ships no extension beyond those two', () => {
+  test('ships no extension beyond the state sidecar', () => {
     const entries = fs.readdirSync(path.join(ROOT, 'extensions'))
       .filter((name) => name !== '.gitkeep')
       .sort();
-    assert.deepEqual(entries, ['gentle-herdr-state.ts', 'herdr-theme-sync.ts']);
+    assert.deepEqual(entries, ['gentle-herdr-state.ts']);
   });
 });
 
@@ -107,33 +111,26 @@ describe('state sidecar', () => {
     }
   });
 
-  test('still carries the Moshi notification channel', () => {
-    assert.ok(source.includes('moshiSendEnvelope'), 'Moshi sender left the producer');
-    assert.ok(source.includes('session.update'), 'Moshi session carrier left the producer');
-    assert.ok(source.includes('approval_required'), 'Moshi ask notification left the producer');
-    assert.ok(source.includes('task_complete'), 'Moshi finish notification left the producer');
-    assert.ok(source.includes('gentle-moshi.json'), 'Moshi flag file contract left the producer');
+  test('carries no customize, bridge, Moshi, theme or panel-opener surface', () => {
+    for (const needle of [
+      'moshiSendEnvelope',
+      'gentle-moshi.json',
+      'herdr-gentle:customize',
+      'gentle-shell-bridge',
+      'registerCustomizePage',
+      'registerCommand',
+      'herdr_session_open',
+      'herdr-theme-sync',
+      'gentle-theme.json',
+      'gentle-sidebar-mode.json',
+    ]) {
+      assert.equal(source.includes(needle), false, `${needle} left in the producer`);
+    }
   });
 
-  test('keeps the two-switch command but not the removed provider slot', () => {
-    // The command itself is back (sidebar agent rows + Moshi only). The
-    // cross-extension provider slot and its registrar are not: they carried the
-    // worktree/ODD/issues switches this package no longer contains.
-    assert.equal(source.includes('herdr-gentle.customize.v1'), false);
-    assert.equal(source.includes('registerCustomizeProviders'), false);
-    const registered = source.indexOf('pi.registerCommand("herdr-gentle:customize"');
-    const gate = source.indexOf('if (!enabled()) return;');
-    assert.ok(registered > 0, '/herdr-gentle:customize left the producer');
-    assert.ok(gate > 0, 'the enabled() pane gate left the producer');
-    assert.ok(registered < gate, 'the command must register before the enabled() pane gate');
-  });
-
-  test('registers exactly one Pi command and no standalone Moshi command', () => {
-    // One command carries both switches; a separate `/herdr-gentle:moshi` was
-    // never requested and must not come back (odd/tasks/customize-notifications.md S1).
+  test('registers no Pi command or standalone Moshi surface', () => {
     const registrations = [...source.matchAll(/registerCommand\(\s*"([^"]+)"/g)].map((match) => match[1]);
-    assert.deepEqual(registrations, ['herdr-gentle:customize'], 'the package registers one command');
-    assert.equal(source.includes('herdr-gentle:moshi'), false, 'the standalone Moshi command stays gone');
+    assert.deepEqual(registrations, [], 'the package registers no command');
   });
 
   test('no longer carries worktree, ODD or issues surfaces', () => {
@@ -160,6 +157,14 @@ describe('documentation', () => {
       'worktree_list',
       'worktree_session_open',
       'odd-list',
+      'herdr_session_open',
+      '/herdr-gentle:customize',
+      'gentle-shell-bridge',
+      'gentle-moshi.json',
+      'gentle-theme.json',
+      'docs/sidebar-control.md',
+      'docs/theme-sync.md',
+      'docs/herdr-session-open.md',
     ];
     for (const file of files) {
       const text = read(file);
@@ -170,13 +175,14 @@ describe('documentation', () => {
   });
 
   test('keeps no removed feature handbook', () => {
-    assert.deepEqual(docsMatching(/^(?:worktree|warp|odd|issues)-/), []);
+    assert.deepEqual(docsMatching(/^(?:worktree|warp|odd|issues|sidebar-control|theme-sync|herdr-session-open)-/), []);
   });
 
-  test('still documents the surviving Herdr and Moshi behavior', () => {
+  test('still documents the surviving Herdr state behavior only', () => {
     const readme = read('README.md');
-    assert.match(readme, /Moshi/);
     assert.match(readme, /Herdr/);
+    assert.match(readme, /gentle_changes_v2|changes/);
+    assert.equal(/Moshi|customize|herdr_session_open|theme sync/i.test(readme), false);
   });
 });
 

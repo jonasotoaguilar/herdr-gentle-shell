@@ -171,18 +171,12 @@ herdr plugin uninstall herdr-gentle-shell
 
 The `unconfigure` action takes the managed sidebar override out of the Herdr
 config and reloads it; the user-owned `[ui.sidebar.agents]` table is left
-intact. The settings exclusion is likewise
-ownership-checked: only the entry this plugin added is removed, while a
-pre-existing identical entry and unrelated settings are preserved. A foreign,
-invalid, or misbound ownership record fails closed: removal warns, preserves
-the entry, and still removes the plugin.
-
-Path convention used below: `node bin/...` runs from the installed plugin
+intact. Path convention used below: `node bin/...` runs from the installed plugin
 root, while `herdr-plugin/bin/...` is a repository location in this checkout.
 `bin/configure.js` lives in the Herdr plugin and is no longer shipped by the
-Pi package: `lib/gentle-sidebar.js` and the extension resolve the installed
-Herdr plugin root through `herdr plugin list --json` (override
-`GENTLE_HERDR_PLUGIN_ROOT` for isolated runs) and run that install's copy.
+Pi package: the extension resolves the installed Herdr plugin root through
+`herdr plugin list --json` (override `GENTLE_HERDR_PLUGIN_ROOT` for isolated
+runs) and runs that install's copy.
 
 The `configure` action runs `node bin/configure.js --apply --reload`: it
 appends one marked pi-only `[ui.sidebar.agents.rows_by_agent]` override for
@@ -439,7 +433,7 @@ See [DESIGN.md](DESIGN.md) §4 (producer) and §5 (consumer), and
   error never claims the native `blocked` state — that is the host's
   NeedsAttention toast and sound, so the sidebar carries the error on the
   durable `gentle_error_v1` token while the pane stays quiet on `working`,
-  and no phone envelope is sent).
+ ).
 - Single-cell row-1 heading (`<icon> <project>` plus ` +N`/` -N`
   inline, exactly one nonempty cell so zero `·` separators; white base with
   `contains` rules keeping ` +` green (added), ` -` red (deleted,
@@ -477,132 +471,7 @@ See [DESIGN.md](DESIGN.md) §4 (producer) and §5 (consumer), and
   nothing and logs one line per reason. The gs pane's own live state stays
   unobservable until the isolated install forwards `HERDR_ENV` to its agent (a
   gentle-ai concern, out of scope here).
-- Gentle mode is enabled by default: while selected, this extension is the single publisher of native `pane.report_agent` (`working`/`blocked`/`idle`) alongside its metadata beats, with session path-or-id binding, monotonic seq, and a serial latest-wins coalesced queue. Parity contract: `working` carries the specific working role in the message (oldest running role word — known short word, unknown sanitized name, or the pink generic `gentle` with no delegation; never bare generic `working`; machine keys unchanged); terminal `idle` fires only on a truly empty settle (principal settled plus zero running/queued plus zero pending plus zero live background jobs plus no human-wait prompt; settle-with-delegates/pending/jobs stays `working`, emitted once). A settle is reconciled from the host's own live truth (`isIdle()`) whenever nothing is active and no work evidence remains, so a run whose settle never reached the producer still reaches `idle` instead of freezing the pane on native `working`; a quiet producer the host never answers stops beating after a bounded budget instead of republishing a count-0 work token forever — but only when it observed no turn, while a turn it saw start keeps beating so the budget never trades a truthful `working` for a false `idle` on a truth-less host; the beat is re-armed by the edges that schedule a publish (ask, review, launch, session changes, jobs), while an ordinary tool edge reaches the row through the host's own truth rather than by re-arming it; the settle-time pending latch is bounded by that settle's finish hold. A reconciled settle is not an observed turn, so it mints no `done` and sends no `task_complete`. Live background jobs (`bash_background` / `monitor`) are read from Gentle Shell's session-scoped `gentle-ai:jobs-sidebar` bus event, so waiting on a CI run or a long command keeps the row on `gentle` and never reaches `done`; `blocked` fires only for an actual human-wait intervention leg with its label (review/RDD execution stays `working`, silent). `blocked` is never derived from an error: native `blocked` is what fires the host's NeedsAttention toast and sound, so a failed run shows our own `error` state — the durable, session-bound `gentle_error_v1` token (republished every beat while the leg stands, cleared when it releases) that the sidebar reduces to the `error` row word — while the pane stays on `working`, and a failed tool call (or a delegate that ended `failed`, or a failed beat transport) changes nothing at all: it is detected and logged, never published, and never reaches the error token. The native status keeps its aggregate meaning — it reads `working` while any delegate runs — while the sidebar row's working-vs-idle decision reads the principal-only `gentle_principal_v1` marker, so an idle principal with a running delegate shows that delegate's own role word or name instead of the principal's `gentle`. Our code never emits `done`/`finished` native states or a Herdr notification (the opt-in Moshi replacement below is a separate, off-by-default channel): the host owns finished text on `done`, `blocked`/unknown presentation, sound, and all desktop attention toasts (ask + finish) — there is no consumer toast path left to dedup. Single publisher by design: the managed native extension file stays on disk and is excluded through an ownership-bound Pi settings entry while Gentle mode is selected. `node bin/gentle-sidebar.js disable` removes only our owned exclusion and managed rows, gates our producer/daemon, and hands the sidebar back to the native publisher (running Pi sessions need `/reload`); never run both publishers on the same pane. Limits (unverified, host-owned): the host `idle`→`done`→`finished` mapping and unknown-state handling are owned by Herdr.
-- Sidebar switch (`enable` / `disable` / `status` / `toggle`):
-  `node bin/gentle-sidebar.js <verb>` picks between this plugin's sidebar rows
-  and the native Herdr sidebar. `status` is read-only; `enable` converges the
-  managed Herdr rows and records the owned native-extension exclusion;
-  `disable` removes only our owned rows and exclusion, never a user table.
-  See [docs/sidebar-control.md](docs/sidebar-control.md).
-- In-Pi switches (`/herdr-gentle:customize`, plus the `Herdr` page of Gentle
-  Shell's customize menu when gentle-shell-bridge answers): three switches, all
-  local state and all reachable from a plain Pi session outside a Herdr pane.
-  The command is registered in the extension factory and always exists; the page
-  is ADDITIVE. The second surface is a handshake, never a package dependency:
-  when gentle-shell-bridge answers — its `gentle-shell-bridge/api/v1` object is
-  published on `globalThis` — the extension also contributes one `Herdr` page to
-  Gentle Shell's own `/gentle:customize` menu with exactly the four options
-  `Herd agents`, `Moshi`, `Theme sync` and `Select theme`, and contributes no
-  page when nothing answers. The page is asked for at session start and again on
-  the bridge's announce (`gentle-shell-bridge:ready`), so a bridge that loads
-  late still produces it; the live provider is its own guard, so a second
-  session start or a repeated announce never stacks a second page, and only the
-  page is dropped on session shutdown (`/reload` replaces it) while the command
-  stays registered. Two surfaces coexisting is by design — no user can end up
-  with none — and a bridge that answers yet refuses the page (no
-  `lib/customize-rows.js`, a provider its bus rejects) simply leaves the command
-  working. Each row is that same switch through the
-  same apply path — `Herd agents` drives `bin/configure.js` exactly as
-  `Sidebar agent rows` does, `Moshi` writes the flag and the settings exclusion
-  exactly as `Moshi notifications` does, and `Theme sync` and `Select theme`
-  are the two `Herdr Theme` settings — so the writes and the "a refusal writes
-  nothing" promise are identical on both surfaces. On the page a setting is one
-  line of `On`/`Off` (or theme) values that the arrows walk and only `Enter`
-  applies, a theme row carries its own swatch and is simply not shown while the
-  sync is on, and the rows carry no `status`: `status` belongs to the command,
-  the surface that exists without the bridge. With
-  no argument that command opens the floating panel in Gentle Shell's own
-  layout: one left `CATEGORIES` list (`Herdr Sidebar`, `Moshi notifications`,
-  `Herdr Theme`)
-  and one right pane headed `<Category> · n/m`, where each setting is ONE line
-  with its options inline — `●` the stored option, `›` the cursor while it sits
-  elsewhere, `○` the rest. The arrows move the option cursor and only `Enter`
-  applies; `Enter` keeps the card open (a Moshi change that needs a Pi reload
-  closes it first), `Esc` closes without a write, `Tab`
-  switches panes and `↑/↓` (or `j/k`) moves between settings. A line whose
-  options do not fit scrolls sideways behind muted `‹` / `›` markers with an
-  `n/m` counter (falling back to a compact `‹ value ›` when not even one option
-  fits), and the Preview block below the panes reads
-  `Preview · <option> · <title>` plus a sample painted with the host theme (a
-  theme option shows that theme's own palette). The footer carries one of three
-  legends after a `Click · ` prefix —
-  `↑/↓ categories · → open · Esc close`,
-  `←/→ choose · Enter apply · ↑/↓ settings · Tab panes · Esc close`, or
-  `←/→ or Tab panes · ↑/↓ move · Enter apply · Esc close` — and compacts
-  instead of wrapping on a narrow card. A click on an option applies exactly
-  that option, a click on a setting's name only moves the focus, a click on a
-  category selects it, and a click outside the panes is ignored. Each category
-  owns its own rows: `Herdr Sidebar`
-  shows the single `Sidebar agent rows` row, and the only Moshi switch is the
-  `Notifications` row under `Moshi notifications`, while `Herdr Theme` owns
-  both theme settings (the `Theme sync` toggle and the inline
-  `Gentle Shell theme` list described in the subsection below). The
-  sidebar and Moshi switches are never mixed — `Sidebar agent rows` neither
-  reads nor writes `gentle-moshi.json`, so turning the agent rows off never
-  turns the notification channel off. Herdr's own
-  done/ask attention (the finished and needs-attention pop-ups and their
-  sound) is Herdr's native behavior, configured in Herdr itself — its config
-  and its settings — and this package deliberately offers no switch for it:
-  the optional Moshi channel below is the only notification surface the
-  package owns. The plain
-  two-step menu stays as the fallback
-  when the TUI helpers or `ctx.ui.custom` are unavailable.
-  `Sidebar agent rows` drives the Herdr plugin's own `bin/configure.js`
-  (`--check` to read, `--apply --reload` / `--uninstall --reload` to change) and
-  never edits the Herdr config itself; `Moshi notifications` writes the flag
-  below and adds or removes the `-extensions/moshi-hooks.ts` exclusion in Pi's
-  `settings.json`, running the `moshi-hook` pairing gate before enabling (a
-  refusal writes nothing) and reloading Pi only when that settings entry
-  actually changed. On the page that last reload is the one accepted
-  limitation: a menu row receives no reload handle, so `Moshi` writes the
-  exclusion and asks for a restart (`Restart Pi so the new Moshi hook exclusion
-  takes effect.`) where the command and the panel reload immediately
-  (`Reloading now to apply the change.`). Every message that points back at
-  these switches names `/herdr-gentle:customize`
-  (`… re-apply On from /herdr-gentle:customize.`), byte-identical to the
-  pre-page build, because the command always exists and no string needs a
-  surface-dependent wording. `/herdr-gentle:customize status` prints
-  one read-only line
-  (`customize status: sidebar=<on|off|unknown> moshi=<on|off>
-  theme-sync=<on|off|unknown> theme=<name|none|unknown>`); an unknown
-  argument, Esc, or a cancelled menu writes nothing. A sidebar verdict of
-  `unknown` is never a refusal: the panel says the state is unknown and
-  choosing `On` still runs the apply step, reporting that step's own error
-  when it refuses (the same behavior the menu always had). The run-by-hand
-  equivalents are the CLI and the flag file shown below.
-- Optional Moshi replacement (off by default): one flag file,
-  `<state dir>/gentle-moshi.json` containing `{"enabled":true}` (the state dir
-  is `GENTLE_STATUS_STATE_DIR`, else the stored `herdr-gentle-agents` state dir
-  under `$XDG_STATE_HOME/herdr` or `~/.local/state/herdr`):
-
-  ```sh
-  dir="${GENTLE_STATUS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/herdr-gentle-agents}"
-  mkdir -p "$dir" && echo '{"enabled":true}' > "$dir/gentle-moshi.json"
-  ```
-
-  `Moshi notifications` in the command, or `Moshi` on the menu's `Herdr` page,
-  writes this flag for you, and enabling there first
-  requires the `moshi-hook` CLI on `PATH` with `moshi-hook status --json`
-  reporting `paired: true` (an unpaired host is refused and nothing is
-  written).
-
-  With the flag on, this plugin **replaces the
-  Moshi-managed Pi hook**: the same Moshi integration (Chat View, Live Activity,
-  session row, terminal context, phone-side approvals) keeps working, but
-  notifications follow this plugin's policy — one when Pi really needs your
-  input (`ask`) and one when Pi really finishes. Nothing per prompt, nothing per
-  turn, and nothing at all while the flag is off: every envelope path requires
-  the flag at send time, so a context captured for Chat View while the channel
-  was on can never authorize a notification after it is turned off. If
-  `extensions/moshi-hooks.ts` is installed, add
-  `-extensions/moshi-hooks.ts` to the `extensions` list in your Pi
-  `settings.json` so the Moshi-managed hook cannot notify in parallel; that edit
-  leaves every other settings key and entry untouched. Removal of the flag (or
-  `{"enabled":false}`) silences this channel immediately — the flag is re-read
-  per event — and restoring the hook entry brings the original notifier back.
-  Moshi owns pairing and credentials; this plugin never
-  reads or stores a token, an absent daemon or unpaired host is a silent
-  no-op, and Pi is never interrupted by a Moshi failure.
+- Gentle mode is enabled by default: while selected, this extension is the single publisher of native `pane.report_agent` (`working`/`blocked`/`idle`) alongside its metadata beats, with session path-or-id binding, monotonic seq, and a serial latest-wins coalesced queue. Parity contract: `working` carries the specific working role in the message (oldest running role word — known short word, unknown sanitized name, or the pink generic `gentle` with no delegation; never bare generic `working`; machine keys unchanged); terminal `idle` fires only on a truly empty settle (principal settled plus zero running/queued plus zero pending plus zero live background jobs plus no human-wait prompt; settle-with-delegates/pending/jobs stays `working`, emitted once). A settle is reconciled from the host's own live truth (`isIdle()`) whenever nothing is active and no work evidence remains, so a run whose settle never reached the producer still reaches `idle` instead of freezing the pane on native `working`; a quiet producer the host never answers stops beating after a bounded budget instead of republishing a count-0 work token forever — but only when it observed no turn, while a turn it saw start keeps beating so the budget never trades a truthful `working` for a false `idle` on a truth-less host; the beat is re-armed by the edges that schedule a publish (ask, review, launch, session changes, jobs), while an ordinary tool edge reaches the row through the host's own truth rather than by re-arming it; the settle-time pending latch is bounded by that settle's finish hold. A reconciled settle is not an observed turn, so it mints no `done` and sends no `task_complete`. Live background jobs (`bash_background` / `monitor`) are read from Gentle Shell's session-scoped bus snapshots and edges (`gentle-ai:jobs-sidebar`, `gentle-pi:herdr-desktop:jobs`, `gentle-pi:herdr-desktop:job-settled`), with a replay request on session start and on the re-sync bound (`gentle-pi:herdr-desktop:tasks-request`), so waiting on a CI run or a long command keeps the row on `gentle` and never reaches `done`; a long job past the bound never fails open to `done` — it keeps holding until an authoritative empty snapshot or settled edge arrives; `blocked` fires only for an actual human-wait intervention leg with its label (review/RDD execution stays `working`, silent). `blocked` is never derived from an error: native `blocked` is what fires the host's NeedsAttention toast and sound, so a failed run shows our own `error` state — the durable, session-bound `gentle_error_v1` token (republished every beat while the leg stands, cleared when it releases) that the sidebar reduces to the `error` row word — while the pane stays on `working`, and a failed tool call (or a delegate that ended `failed`, or a failed beat transport) changes nothing at all: it is detected and logged, never published, and never reaches the error token. The native status keeps its aggregate meaning — it reads `working` while any delegate runs — while the sidebar row's working-vs-idle decision reads the principal-only `gentle_principal_v1` marker, so an idle principal with a running delegate shows that delegate's own role word or name instead of the principal's `gentle`. Our code never emits `done`/`finished` native states or a Herdr notification: the host owns finished text on `done`, `blocked`/unknown presentation, sound, and all desktop attention toasts (ask + finish) — there is no consumer toast path left to dedup. Single publisher by design: never run both publishers on the same pane. Limits (unverified, host-owned): the host `idle`→`done`→`finished` mapping and unknown-state handling are owned by Herdr.
 - Delegation completion reconciled from Gentle Shell presence files, not chat
   delivery: a delegate resolves only from an explicit terminal status or a
   witnessed absence in a strictly newer verified activity generation of the
@@ -615,82 +484,6 @@ See [DESIGN.md](DESIGN.md) §4 (producer) and §5 (consumer), and
   leg; a delegate that ended `failed` is detected and logged, never published
   as state.
 - TTL-bounded tokens: stale panes fall back to native `idle`.
-### Theme sync (Herdr palette follows Pi)
-
-`Theme sync` and `Select theme` — the `Herdr Theme` settings of
-`/herdr-gentle:customize`, and the `Theme sync` and `Select theme` rows of the
-Gentle Shell customize menu's `Herdr` page when the bridge answers — are one
-switch and one pinned theme.
-`Theme sync` is **OFF by default**: while it is on, Herdr's palette is the
-palette of the theme Pi is showing, and it follows a theme change while Pi keeps
-running. While it is off, `Gentle Shell theme` pins one Gentle Shell / Pi theme
-from Pi's own inline list (`None` first, then the host's order) and `None`
-clears the pin. While the sync is on, `Gentle Shell theme` is not offered at
-all: it is absent from the panel and from the page alike, and it comes back on
-the surface you already have the moment the sync is turned off. A theme attempt
-that still arrives (the plain fallback menu, the apply path) writes nothing and
-is refused with `Turn Theme sync off to pick a specific theme.`. Turning the
-sync off writes nothing to Herdr, so **Herdr keeps the last applied palette** — a
-fresh install
-whose sync is off and whose theme is unassigned writes nothing at all. State is
-one file, `gentle-theme.json`, beside `gentle-moshi.json`.
-
-The writer runs **in process in this Pi package**
-(`lib/herdr-theme-config.js` plans it, `lib/herdr-theme-apply.js` writes it,
-`extensions/herdr-theme-sync.ts` follows the theme), so the Herdr plugin is not
-involved and needs no update for this feature. It is a **line splicer, not a TOML
-validator**: it finds the boundaries of your `[theme]` and `[theme.custom]`
-tables (a header only counts at a real line start, never inside a multi-line
-string, array or comment) and treats every line outside them as opaque bytes —
-nothing there is validated or rewritten (escapes included), and an invalid line
-outside those tables is left exactly as it is, because Herdr already refuses such
-a file (the scanner only looks at those lines far enough to find where a table
-starts and ends). A
-splice invariant is enforced before a plan is returned: the non-theme lines of
-the output must be byte-identical to the input's.
-
-Inside the two theme tables it edits in place and keeps two kinds of value
-apart: a value you already had is replaced where it stands and remembered by one
-comment recording **the whole original line** (one per key; the first original
-wins, and restoring gives back your quoting, spacing and inline comment — or
-**your current comment** when you edited it after the planner wrote the value,
-because the latest edit wins), while
-a token you did not have is written inside ONE marked block — a `begin`/`end`
-comment pair naming this package, spelled `begin created` when the planner also
-created the table and closed with `end after a missing line ending` when placing
-the block also added the file's missing final newline, so clearing gives that
-byte back — at the
-end of `[theme.custom]`, regenerated on every apply. Leaving a theme therefore
-never leaves a stale colour: a token that leaves the projection is restored from
-its comment byte for byte (or when the projection returns to the recorded value),
-or dropped with the block when the package created it, and a token you own
-without such a comment is never touched. Removing or moving that block is refused
-(`ambiguous herdr-gentle-shell marker above the managed block`) when a
-marker-shaped comment directly above `begin` would end up attached to the key
-under it. Everything else — other tables,
-comments, ordering, a BOM, CRLF or mixed endings, a missing final newline — is
-preserved, a one-time `<config>.herdr-gentle-shell.bak` is published atomically
-before the first modification and never overwritten, and a temp file that
-survives a failed replace is named in the error instead of being hidden, while a
-temp path the writer did not create itself is never deleted (the apply reports
-the `EEXIST` and leaves it alone). What
-fails closed, with the line number and no write, is what a theme-table edit
-cannot be done safely over: `auto_switch` with a value other than `false`,
-`dark_name`, `light_name`, a top-level `theme` key, a dotted key extending the
-theme tables, a duplicated `[theme]`/`[theme.custom]` table or duplicated key
-inside them, a line inside the marked block that is not a token assignment, and a
-value the plan must touch that is not a strict single-line string/boolean/number
-(an unterminated multi-line string or array anywhere also blocks the plan,
-because table boundaries depend on it). While the sync is on (or a theme is
-pinned) the package owns the tokens it projects, so another tool that rewrites
-the same keys (a desktop-theme sync, for example) overwrites them on its next run
-and the next palette change here overwrites them back. There is no "full clear":
-a projection always carries a theme name, so a `name` line the planner inserted
-stays, and only the `[theme.custom]` table it created is removed again. See
-[docs/theme-sync.md](docs/theme-sync.md) for the golden example, the exact
-comment and block lines, what is and is not guaranteed, the refusals, the
-notices and the limits.
-
 ## Documentation
 
 | Your task | Start here |
@@ -700,8 +493,6 @@ notices and the limits.
 | Open decisions blocking implementation | [DESIGN.md](DESIGN.md) §10 |
 | Supervision triage (read-only doctor/trace/whois) | [docs/diagnostics.md](docs/diagnostics.md) |
 | Lifecycle recovery and interruption (polling fallback) | [docs/supervision.md](docs/supervision.md) |
-| Sidebar switch (`bin/gentle-sidebar.js`) | [docs/sidebar-control.md](docs/sidebar-control.md) |
-| Theme sync (Pi palette → Herdr theme, written in process) | [docs/theme-sync.md](docs/theme-sync.md) |
 | Performance trace and its report | [docs/performance-trace.md](docs/performance-trace.md) |
 
 ## Next Steps

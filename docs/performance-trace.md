@@ -282,7 +282,7 @@ From one isolated run in this repository's worktree, on the Node runtime in use
   and `compareRuns(a, b)` with its three comparability guards. No fs, no clock.
 - `lib/host-settings.js` — the read-only tui-mode reader. It has no write path.
 - `extensions/gentle-herdr-state.ts` — does not trace: the producer publishes
-  Herdr tokens and Moshi notifications only.
+  Herdr state tokens only.
 - `herdr-plugin/bin/gentle-perf-report.js` — the read-only report CLI.
 - `herdr-plugin/bin/gentle-status.js` — the daemon frame event, gated by the
   same environment variable.

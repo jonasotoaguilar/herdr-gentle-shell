@@ -203,21 +203,9 @@ describe('manifest read-only diagnostic actions (S2/S5)', () => {
     assert.equal(hit, undefined);
   });
 
-  it('wires no guessed sidebar action form (sidebar unit owns the helper)', () => {
-    // The sidebar unit (bin/gentle-sidebar.js + docs/sidebar-control.md) is
-    // still in flight: this slice asserts only that no invented sidebar
-    // command is wired, without pinning what the future action must look
-    // like. The configure/unconfigure pair above stays the only sidebar
-    // wiring until the sidebar unit delivers its forms.
+  it('wires no sidebar switch action (there is nothing left to toggle)', () => {
     const hit = readManifest().actions.find((a) => a.id === 'sidebar');
-    if (hit !== undefined) {
-      assert.ok(
-        (hit.command ?? []).every(
-          (part) => part !== 'bin/gentle-sidebar.js' || fs.existsSync(path.join(PLUGIN_ROOT, part)),
-        ),
-        'no sidebar action pointing at a helper that does not exist',
-      );
-    }
+    assert.equal(hit, undefined, 'no sidebar switch action is wired');
   });
 });
 

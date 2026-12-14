@@ -2,12 +2,10 @@
 // The daemon's state-dir probe family must match every other consumer.
 //
 // `herdr-plugin/bin/gentle-status.js` both reads and WRITES the shared state
-// dir (pidfile, sidebar mode, notification ledger, interruption ledger), so
-// its probe family decides where those writes land. A family that omits a file
-// the other consumers recognise makes the daemon create state in the
-// Herdr-injected dir while the stored dir holds the real flags; once a family
-// file exists in the injected dir, resolution flips there for everyone and a
-// stored DISABLED toggle reads as MISSING — and missing means enabled.
+// dir (pidfile, interruption ledger, refresh request), so its probe family
+// decides where those writes land. A family that omits a file the other
+// consumers recognise makes the daemon create state in the Herdr-injected dir
+// while the stored dir holds the real state.
 //
 // Fully isolated: sandbox HOME/XDG, a fake `herdr`, and a socket path that
 // never exists. The host daemon is never touched.
@@ -21,7 +19,7 @@ const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const DAEMON_BIN = path.join(REPO_ROOT, 'herdr-plugin', 'bin', 'gentle-status.js');
-const SIDEBAR = require('../lib/gentle-sidebar.js');
+const DIAGNOSTICS = require('../herdr-plugin/lib/gentle-diagnostics.js');
 
 const FAKE_HERDR = `#!/bin/sh
 if [ "$1" = "agent" ] && [ "$2" = "list" ]; then printf '{"result":{"agents":[]}}\\n'; exit 0; fi
@@ -30,17 +28,11 @@ echo "fake-herdr: unknown command $*" >&2
 exit 1
 `;
 
-// Every file that proves a state dir is ours. The plugin toggles file is the
-// one that used to be missing from this resolver.
+// Every file that proves a state dir is ours.
 const KNOWN_FILES = [
-  'gentle-sidebar-mode.json',
-  'gentle-moshi.json',
-  'pi-extension-exclusion-owned',
   'gentle-status.pid',
   'gentle-interruptions.json',
   'installer-state',
-  'gentle-worktree-mode.json',
-  'gentle-plugin-tools.json',
 ];
 
 function cmdlineNamesUs(pid) {
@@ -157,8 +149,8 @@ describe('daemon state-dir probe family', () => {
   }
 
   it('a stored known file keeps the resolution on the stored dir after the pidfile write (fail-open regression)', async () => {
-    await daemonCycle('known-family', { 'gentle-plugin-tools.json': '{"version":1,"odd":false,"issues":false}\n' }, (cycle) => {
-      assert.equal(SIDEBAR.stateDir(cycle.env), cycle.stored, 'resolution does not flip after the pidfile write');
+    await daemonCycle('known-family', { 'gentle-interruptions.json': '{"version":1,"panes":{}}\n' }, (cycle) => {
+      assert.equal(DIAGNOSTICS.resolveStateDir(cycle.env), cycle.stored, 'resolution does not flip after the pidfile write');
     });
   });
 });
