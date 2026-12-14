@@ -2909,45 +2909,59 @@ export default function (pi) {
   // pane.report_agent state seq still starts at 1.
   const NATIVE_SOURCE = "herdr:pi";
   const NATIVE_AGENT = "pi";
-  // Same clock-seeded rule as nativeSeq above: the session binding is the
-  // report that must win after a restart, so it can never be zero-based.
-  let nativeSessionSeq = Date.now() * 1000;
+  // Herdr keeps ONE sequence watermark per source across both
+  // `pane.report_agent_session` and `pane.report_agent`: a report whose seq is
+  // not strictly greater than the last accepted one is accepted by the API and
+  // silently ignored by the pane state. Session bindings and state reports
+  // therefore share the single `nativeSeq` counter AND are serialized in the
+  // order their seq is allocated, so a binding can never bump the watermark
+  // ahead of the state report it was meant to accompany (that starvation is
+  // what hid working/blocked/idle transitions and their notifications).
+  let nativeWriteChain = Promise.resolve();
 
-  async function reportSession(sessionStartSource) {
-    if (!enabled()) return;
-    const binding = nativeBinding();
-    if (!binding) return;
-    nativeSessionSeq += 1;
-    const seq = nativeSessionSeq;
-    const params = {
-      pane_id: paneId,
-      source: NATIVE_SOURCE,
-      agent: NATIVE_AGENT,
-      seq,
-      ...binding,
-    };
-    if (typeof sessionStartSource === "string" && sessionStartSource.length > 0) {
-      params.session_start_source = sessionStartSource;
-    }
-    const base = `${SOURCE}:session:${seq}`;
-    // The result is deliberately discarded: this is the fire-and-forget
-    // session binding, and `void` states that intent for the linter.
-    void (await sendRequestAttempt(
-      {
-        id: `${base}:0:${randomUUID()}`,
-        method: "pane.report_agent_session",
-        params,
-      },
-      500,
-    ).catch(() => false) ||
-      (await sendRequestAttempt(
+  function nativeOrdered(task) {
+    const run = nativeWriteChain.then(task, task);
+    nativeWriteChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  function reportSession(sessionStartSource) {
+    return nativeOrdered(async () => {
+      if (!enabled()) return;
+      const binding = nativeBinding();
+      if (!binding) return;
+      nativeSeq += 1;
+      const seq = nativeSeq;
+      const params = {
+        pane_id: paneId,
+        source: NATIVE_SOURCE,
+        agent: NATIVE_AGENT,
+        seq,
+        ...binding,
+      };
+      if (typeof sessionStartSource === "string" && sessionStartSource.length > 0) {
+        params.session_start_source = sessionStartSource;
+      }
+      const base = `${SOURCE}:session:${seq}`;
+      // The result is deliberately discarded: this is the fire-and-forget
+      // session binding, and `void` states that intent for the linter.
+      void (await sendRequestAttempt(
         {
-          id: `${base}:1:${randomUUID()}`,
+          id: `${base}:0:${randomUUID()}`,
           method: "pane.report_agent_session",
           params,
         },
-        1500,
-      ).catch(() => false)));
+        500,
+      ).catch(() => false) ||
+        (await sendRequestAttempt(
+          {
+            id: `${base}:1:${randomUUID()}`,
+            method: "pane.report_agent_session",
+            params,
+          },
+          1500,
+        ).catch(() => false)));
+    });
   }
 
   // Start the session binding without waiting for it (see
@@ -2993,29 +3007,35 @@ export default function (pi) {
         const binding = nativeBinding();
         if (!binding) continue;
         if (!NATIVE_STATES.includes(next.state)) continue;
-        nativeSeq += 1;
-        const seq = nativeSeq;
-        let ok = false;
         nativeSending = next;
+        let ok = false;
         try {
-          for (let attempt = 0; attempt < NATIVE_MAX_ATTEMPTS && !ok; attempt += 1) {
-            ok = await sendRequestAttempt(
-              {
-                id: `${SOURCE}:native:${seq}:${attempt}:${randomUUID()}`,
-                method: "pane.report_agent",
-                params: {
-                  pane_id: paneId,
-                  source: NATIVE_SOURCE,
-                  agent: NATIVE_AGENT,
-                  state: next.state,
-                  message: next.message,
-                  ...binding,
-                  seq,
+          ok = await nativeOrdered(async () => {
+            // Allocate the seq INSIDE the serialized write so arrival order at
+            // Herdr always matches increasing seq (session + state share one
+            // watermark per source).
+            nativeSeq += 1;
+            const seq = nativeSeq;
+            for (let attempt = 0; attempt < NATIVE_MAX_ATTEMPTS && !ok; attempt += 1) {
+              ok = await sendRequestAttempt(
+                {
+                  id: `${SOURCE}:native:${seq}:${attempt}:${randomUUID()}`,
+                  method: "pane.report_agent",
+                  params: {
+                    pane_id: paneId,
+                    source: NATIVE_SOURCE,
+                    agent: NATIVE_AGENT,
+                    state: next.state,
+                    message: next.message,
+                    ...binding,
+                    seq,
+                  },
                 },
-              },
-              attempt === 0 ? 500 : 1500,
-            );
-          }
+                attempt === 0 ? 500 : 1500,
+              );
+            }
+            return ok;
+          });
         } finally {
           // Released on success AND failure: a send that never landed leaves
           // `nativeLastOk` behind, so the next beat still retries the
@@ -3697,8 +3717,9 @@ export default function (pi) {
     retainContext(ctx);
     // LIVE-1: re-bind the session like the managed publisher did, so a
     // restart or re-announcement never leaves the pane binding-less while
-    // metadata beats flow.
-    void reportSession();
+    // metadata beats flow. Remember the pending binding so the state beat
+    // awaits it and allocates a strictly newer shared seq.
+    startSessionReport();
     agentActive = true;
     settled = false;
     turnSettled = false;
