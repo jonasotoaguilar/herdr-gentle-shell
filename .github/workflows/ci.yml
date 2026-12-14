@@ -4,7 +4,7 @@ name: CI
 # shell-script checks, and TOML manifest validation. Runs the same gates
 # locally via:
 #   node --test tools/*.test.js (skipped with ::notice:: when no test files exist)
-#   node --check on bin/ and lib/
+#   node --check on lib/ and herdr-plugin/
 #   sh -n scripts/release-* && shellcheck -x scripts/release-*
 #   python3 TOML parse of herdr-plugin/herdr-plugin.toml
 
@@ -54,9 +54,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(bin/*.js lib/*.js herdr-plugin/bin/*.js herdr-plugin/lib/*.js)
+          files=(lib/*.js herdr-plugin/bin/*.js herdr-plugin/lib/*.js)
           if [ ${#files[@]} -eq 0 ]; then
-            echo "::notice::Skipping JS syntax check - no bin/*.js or lib/*.js found"
+            echo "::notice::Skipping JS syntax check - no lib/*.js files found"
             exit 0
           fi
           for f in "${files[@]}"; do

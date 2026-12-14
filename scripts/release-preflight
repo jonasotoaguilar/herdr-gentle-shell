@@ -14,7 +14,7 @@
 # other package's version is never compared.
 #
 # Shared gate (both series): Node tests (node --test tools/*.test.js), JS
-# syntax checks (node --check over bin/, lib/, herdr-plugin/bin/,
+# syntax checks (node --check over lib/, herdr-plugin/bin/,
 # herdr-plugin/lib/), TOML
 # parse of herdr-plugin/herdr-plugin.toml including min_herdr_version
 # presence, npm pack --dry-run for the Pi package plus an npm pack
@@ -87,8 +87,8 @@ fi
 pass "running: node --test tools/*.test.js"
 node --test tools/*.test.js
 
-pass "running: node --check on bin/, lib/ and herdr-plugin/"
-for f in bin/*.js lib/*.js herdr-plugin/bin/*.js herdr-plugin/lib/*.js; do
+pass "running: node --check on lib/ and herdr-plugin/"
+for f in lib/*.js herdr-plugin/bin/*.js herdr-plugin/lib/*.js; do
   node --check "$f"
 done
 
