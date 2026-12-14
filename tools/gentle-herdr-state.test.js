@@ -4202,6 +4202,50 @@ test('LIVE-1 RED: agent_start re-publishes the session binding', async () => {
   }
 });
 
+// Herdr keeps ONE sequence watermark per source across both
+// pane.report_agent_session and pane.report_agent: any report whose seq is not
+// strictly greater than the last accepted one is silently ignored by the pane
+// state. Session bindings and state reports share the single counter and are
+// serialized in arrival order, so a binding can never starve the working /
+// blocked / idle transition that drives the native notifications.
+test('native session and state reports share one strictly increasing seq per source', async () => {
+  const wire = await startNativeWire();
+  const { factory, prevEnv } = await loadNativeFactory(wire.sockPath, 'pane-shared-seq', '1');
+  try {
+    const h = harness();
+    factory(h.pi);
+    const sessionFile = '/tmp/gentle-shared-seq-session';
+    let idle = false;
+    const ctx = {
+      mode: 'tui',
+      sessionManager: { getSessionId: () => 'sess-shared-seq', getSessionFile: () => sessionFile, getEntries: () => [] },
+      isIdle: () => idle,
+    };
+    h.fire('session_start', {}, ctx);
+    await wire.waitFor((r) => r.method === 'pane.report_agent_session', 4000, 'session_start binding');
+    h.fire('agent_start', {}, ctx);
+    await wire.waitFor((r) => r.method === 'pane.report_agent' && r.params.state === 'working', 4000, 'working report');
+    idle = true;
+    h.fire('agent_settled', {}, ctx);
+    await wire.waitFor((r) => r.method === 'pane.report_agent' && r.params.state === 'idle', 4000, 'idle report');
+
+    const native = wire.received.filter(
+      (r) => (r.method === 'pane.report_agent' || r.method === 'pane.report_agent_session') && r.params.source === 'herdr:pi',
+    );
+    assert.ok(native.length >= 4, `expected binding + state reports, saw ${native.length}`);
+    const seqs = native.map((r) => r.params.seq);
+    for (let i = 1; i < seqs.length; i += 1) {
+      assert.ok(
+        seqs[i] > seqs[i - 1],
+        `seq must strictly increase in arrival order: ${JSON.stringify(native.map((r) => [r.method, r.params.state, r.params.seq]))}`,
+      );
+    }
+  } finally {
+    restoreNativeEnv(prevEnv);
+    await wire.close();
+  }
+});
+
 test('LIVE-2 RED: background launch ack (queued, mode background) counts as running verify', async () => {
   const wire = await startT2bWire('test-pane-live-bg');
   try {
