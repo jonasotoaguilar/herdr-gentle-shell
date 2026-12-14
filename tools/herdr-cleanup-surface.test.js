@@ -20,11 +20,9 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
 
-// The package ships three Pi extensions: the Herdr state producer, the
-// retained worktree session opener (S6), and the theme sync follower.
+// The package ships the Herdr state producer and the theme sync follower.
 const DECLARED_EXTENSIONS = [
   './extensions/gentle-herdr-state.ts',
-  './extensions/herdr-session-open.ts',
   './extensions/herdr-theme-sync.ts',
 ];
 const EXTENSION = path.join(ROOT, 'extensions', 'gentle-herdr-state.ts');
@@ -70,16 +68,16 @@ const REMOVED_LIB_FAMILIES = [
 ];
 
 describe('package manifest', () => {
-  test('declares the state sidecar, the session opener and the theme sync as Pi extensions', () => {
+  test('declares the state sidecar and the theme sync as Pi extensions', () => {
     const pkg = JSON.parse(read('package.json'));
     assert.deepEqual(pkg.pi.extensions, DECLARED_EXTENSIONS);
   });
 
-  test('ships no extension beyond those three', () => {
+  test('ships no extension beyond those two', () => {
     const entries = fs.readdirSync(path.join(ROOT, 'extensions'))
       .filter((name) => name !== '.gitkeep')
       .sort();
-    assert.deepEqual(entries, ['gentle-herdr-state.ts', 'herdr-session-open.ts', 'herdr-theme-sync.ts']);
+    assert.deepEqual(entries, ['gentle-herdr-state.ts', 'herdr-theme-sync.ts']);
   });
 });
 

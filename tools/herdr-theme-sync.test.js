@@ -387,11 +387,10 @@ const APPLIED_CONFIG = [
 /* ------------------------------------------------------------------ tests */
 
 describe('package manifest', () => {
-  test('declares the theme sync as a third Pi extension, after the existing pair', () => {
+  test('declares the theme sync as the second Pi extension', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     assert.deepEqual(pkg.pi.extensions, [
       './extensions/gentle-herdr-state.ts',
-      './extensions/herdr-session-open.ts',
       './extensions/herdr-theme-sync.ts',
     ]);
     assert.equal(pkg.files.includes('extensions'), true, 'the new extension ships with the package');
