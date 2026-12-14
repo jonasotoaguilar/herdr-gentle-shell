@@ -180,7 +180,7 @@
 //                       execution is active, so commands/widgets that prompt
 //                       while idle never become ask; nested/duplicate
 //                       lifecycle coalesces into one boolean leg. A command
-//                       menu (`/rdd`, `/warp` list, the `customize` fallback)
+//                       menu (`/rdd`, `/warp` list)
 //                       renders through `ctx.ui.select` -> `kind: "select"`,
 //                       the same kind a real question uses, and the host
 //                       gives no origin signal — so the span withdraws the
@@ -268,8 +268,7 @@
 // Async semantics (async-and-realtime guidance): at-least-once snapshot
 // beats + TTL expiry; no end-to-end exactly-once claim. Desktop toast dedup
 // is Herdr's native edge-triggered semantics; the producer's contribution is
-// a stable per-episode intentId (ask label correlation, and the Moshi
-// approval action id when the phone channel is enabled).
+// a stable per-episode intentId (ask label correlation).
 // @ts-nocheck
 
 import net from "node:net";
@@ -808,16 +807,13 @@ const DONE_HOLD_MS = 5000;
 const DONE_HOLD_MIN_MS = 1000;
 export const DONE_HOLD_MAX_MS = 300000;
 const DONE_HOLD_ENV = "GENTLE_HERDR_DONE_HOLD_MS";
-// Staleness bound for the background-job snapshot. Gentle Shell emits
-// `gentle-ai:jobs-sidebar` on job EDGES only — start, monitor line batch, stop,
-// exit, session shutdown (`refreshJobStatus` in extensions/gentle-agents.ts has
-// no periodic caller) — so a silent `bash_background` job never refreshes it. A
-// snapshot older than this bound therefore counts as ZERO jobs: fail OPEN.
-// Finishing while a job silently runs is a nuisance; latching the session
-// non-terminal on a snapshot that no longer describes the session is the
-// incident this bound exists to prevent (odd/tasks/restore-done-idle.md). Five
-// minutes is the generous end of the [30 s, 5 min] band: a job longer than this
-// fails open early, and a missed exit event delays `done` by at most this long.
+// Re-sync interval for the background-job snapshot. Gentle Shell publishes job
+// snapshots on job EDGES only, so a long silent job never refreshes its own
+// snapshot. After this bound the producer requests an authoritative replay from
+// Gentle Shell (`gentle-pi:herdr-desktop:tasks-request`) instead of counting the
+// old snapshot as ZERO jobs: a running job must never be mistaken for a finished
+// session (S6). The snapshot is cleared only by an explicit empty snapshot, a
+// job-settled edge, or a session reset.
 export const JOBS_SNAPSHOT_TTL_MS = 300000;
 const JOBS_TTL_ENV = "GENTLE_HERDR_JOBS_TTL_MS";
 const JOBS_TTL_MIN_MS = 100;
@@ -859,6 +855,11 @@ const PERMISSION_EVENT = "pi-permission-system:permission-request";
 // published on the Pi event bus, session-scoped and display-only:
 // `{ sessionId, snapshot: { jobs: [{ id, label, startedAt }] } }`.
 const JOBS_SIDEBAR_EVENT = "gentle-ai:jobs-sidebar";
+// Running-only replay snapshot and settled edge published by Gentle Shell's
+// Herdr desktop events, plus the request that asks for a replay.
+const HERDR_DESKTOP_JOBS_EVENT = "gentle-pi:herdr-desktop:jobs";
+const HERDR_DESKTOP_JOB_SETTLED_EVENT = "gentle-pi:herdr-desktop:job-settled";
+const HERDR_DESKTOP_TASKS_REQUEST_EVENT = "gentle-pi:herdr-desktop:tasks-request";
 // Neither `gentle-pi:review:blocked` (reserved hook: no producer exists) nor
 // `gentle-ai:review-sidebar` snapshots (entry publishes fire before the
 // forecast branch, so they prove no reviewer route) are observed: no handler
@@ -1584,12 +1585,10 @@ export async function liveSummarizeRoots(roots) {
 //
 // S15 identity rename: the active plugin lookup id is herdr-gentle-shell, but
 // every stored state path keeps the herdr-gentle-agents segment (no migration
-// step, no orphaned flags). This family is IDENTICAL in lib/worktree-mode.js,
-// lib/gentle-sidebar.js, herdr-plugin/bin/gentle-status.js and
+// step, no orphaned state). This family is IDENTICAL in lib/perf-trace.js,
+// herdr-plugin/bin/gentle-status.js and
 // herdr-plugin/lib/gentle-diagnostics.js, so every consumer agrees on which
-// directory is ours. Entries are kept even for flags this package no longer
-// writes: an upgraded install still carries them, and a family that differs
-// between consumers splits the state across both dirs.
+// directory is ours.
 const SIDEBAR_STATE_SEGMENT = "herdr-gentle-agents";
 const SIDEBAR_ACTIVE_PLUGIN_ID = "herdr-gentle-shell";
 // S1c: an injected path is honoured only when its basename names a directory
@@ -1601,14 +1600,9 @@ const SIDEBAR_ACTIVE_PLUGIN_ID = "herdr-gentle-shell";
 // not own (or the same name under another root) is exactly what splits them.
 const SIDEBAR_OWNED_DIR_NAMES = [SIDEBAR_ACTIVE_PLUGIN_ID, SIDEBAR_STATE_SEGMENT];
 const SIDEBAR_STATE_KNOWN_FILES = [
-  "gentle-sidebar-mode.json",
-  "gentle-moshi.json",
-  "pi-extension-exclusion-owned",
   "gentle-status.pid",
   "gentle-interruptions.json",
   "installer-state",
-  "gentle-worktree-mode.json",
-  "gentle-plugin-tools.json",
 ];
 
 function sidebarStatePluginsDir() {
@@ -1722,1552 +1716,7 @@ function requestStatusRefresh() {
   }
 }
 
-// Optional Moshi notification mirror (DESIGN §7): one flag file, read per
-// event. The producer extension owns it; the consumer daemon never publishes
-// to Moshi (single emitter). Enabling is the flag plus, while
-// `extensions/moshi-hooks.ts` is installed, adding `-extensions/moshi-hooks.ts`
-// to the Pi settings `extensions` list so the Moshi-managed hook cannot notify
-// in parallel. The flag path mirrors the daemon's stateRoot() resolution above,
-// so both sides agree without a shared helper — this file must stay
-// self-contained.
-function moshiFlagPath() {
-  return join(sidebarEffectiveDir(), "gentle-moshi.json");
-}
-
-function moshiFlagEnabled(path) {
-  try {
-    const raw = JSON.parse(fs.readFileSync(path, "utf8"));
-    return isRecord(raw) && raw.enabled === true;
-  } catch {
-    return false;
-  }
-}
-
-// Sidebar mode file under the same resolved state directory:
-// {version:1,enabled:boolean}. Missing defaults to enabled for current-install
-// compatibility; malformed never publishes. The switch that writes it ships as
-// the package CLI (bin/gentle-sidebar.js), which owns the managed Herdr rows and
-// the owned native-extension exclusion.
-const SIDEBAR_MODE_VERSION = 1;
-
-function sidebarModePath() {
-  return join(sidebarEffectiveDir(), "gentle-sidebar-mode.json");
-}
-
-function readSidebarMode() {
-  let raw;
-  try {
-    raw = fs.readFileSync(sidebarModePath(), "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return { state: "missing", publish: true };
-    return { state: "malformed", publish: false };
-  }
-  let doc;
-  try {
-    doc = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
-  } catch {
-    return { state: "malformed", publish: false };
-  }
-  if (!isRecord(doc) || doc.version !== SIDEBAR_MODE_VERSION || typeof doc.enabled !== "boolean") {
-    return { state: "malformed", publish: false };
-  }
-  return doc.enabled ? { state: "enabled", publish: true } : { state: "disabled", publish: false };
-}
-
-function sidebarPublishingEnabled() {
-  try {
-    return readSidebarMode().publish;
-  } catch {
-    return false;
-  }
-}
-
-/* ------------------------------------------------------------ moshi */
-
-// Optional Moshi replacement (DESIGN §7). With the flag on, this extension
-// takes over the whole integration the Moshi-managed Pi hook used to provide
-// — the same `session.update` envelopes over the Moshi daemon socket — so
-// Chat View, Live Activity, the session row and the terminal context keep
-// working, while notifications follow OUR policy: one per real ask episode
-// and one per real finish, never per prompt or per turn. Moshi still owns
-// pairing and credentials (this code never reads a token), and every send is
-// best effort: an absent daemon is a silent no-op that never interrupts Pi.
-//
-// This file ships as plain JavaScript inside a .ts file (Pi loads it through
-// jiti; the tests load a copy as .mjs), so it carries no type annotations.
-const MOSHI_AGENT = "pi";
-const MOSHI_MAX_CHILD_HEADER = 16 * 1024;
-// Upper bound on one envelope's socket lifetime. Long enough for a local
-// daemon to answer a session.update, short enough that a hung peer cannot tie
-// up a descriptor for the rest of the session.
-const MOSHI_SEND_TIMEOUT_MS = 2000;
-
-function moshiSocketPath() {
-  const override = process.env.MOSHI_SOCKET_PATH;
-  if (typeof override === "string" && override.length > 0) return override;
-  if (process.platform === "darwin") {
-    return join(homedir(), "Library", "Application Support", "Moshi", "moshi-hook.sock");
-  }
-  if (process.platform === "win32") return "\\\\.\\pipe\\moshi-hook";
-  const runtime = process.env.XDG_RUNTIME_DIR;
-  if (typeof runtime === "string" && runtime.length > 0) return join(runtime, "moshi-hook.sock");
-  return "/tmp/moshi-hook.sock";
-}
-
-const moshiInFlight = new Set();
-
-// One envelope per connection: JSON line, half-close, drain the ack — the
-// wire protocol of the Moshi daemon socket. Every failure resolves silently.
-function moshiSendEnvelope(envelope) {
-  try {
-    const sock = net.connect({ path: moshiSocketPath() });
-    const done = new Promise((resolve) => sock.once("close", () => resolve()));
-    moshiInFlight.add(done);
-    void done.then(() => moshiInFlight.delete(done));
-    // A peer that accepts the envelope and never finishes the connection holds
-    // this socket — and its fd — in FIN_WAIT_2 for the life of the session: the
-    // half-close below is not an answer from it, only a request. One bounded,
-    // unref'd destroy settles the envelope either way, so `moshiInFlight`
-    // always drains and a broken daemon can never accumulate open handles.
-    const giveUp = setTimeout(() => {
-      try {
-        sock.destroy();
-      } catch {
-        // Already gone; the close event below still settles the promise.
-      }
-    }, MOSHI_SEND_TIMEOUT_MS);
-    giveUp.unref?.();
-    sock.once("close", () => clearTimeout(giveUp));
-    sock.setNoDelay(true);
-    sock.on("error", () => {
-      try {
-        sock.destroy();
-      } catch { /* best effort: a failure here is non-fatal */ }
-    });
-    sock.once("connect", () => {
-      sock.write(`${JSON.stringify(envelope)}\n`);
-      sock.end();
-    });
-    sock.on("data", () => {});
-  } catch {
-    // Moshi absent is never an error for Pi.
-  }
-}
-
-// session_shutdown is awaited by the host: without draining, the process can
-// exit before the socket connects and the session never closes in Moshi.
-function moshiFlushSends(timeoutMs) {
-  if (moshiInFlight.size === 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs);
-    void Promise.all([...moshiInFlight]).then(() => {
-      clearTimeout(timer);
-      resolve();
-    });
-  });
-}
-
-function moshiCommandOutput(command, args, timeout) {
-  try {
-    const result = spawnSync(command, args, { encoding: "utf8", timeout, windowsHide: true });
-    return typeof result.stdout === "string" ? result.stdout : "";
-  } catch {
-    return "";
-  }
-}
-
-// Terminal identity for the envelopes (Chat View, jump-to, approval routing).
-// Resolved once, lazily: enabling Moshi is what pays for the tmux probe.
-// Herdr identity comes straight from the environment Herdr stamps into every
-// pane; labels are resolved daemon-side from these ids.
-let moshiTerminalCache;
-
-function moshiTerminal() {
-  if (moshiTerminalCache) return moshiTerminalCache;
-  const tmuxPane = process.env.TMUX_PANE ?? "";
-  const tmuxEnv = process.env.TMUX ?? "";
-  const comma = tmuxEnv.indexOf(",");
-  const tmuxSocket = comma > 0 ? tmuxEnv.slice(0, comma) : "";
-  let tmuxSession = "";
-  let tmuxWindow = "";
-  if (tmuxEnv) {
-    const args = ["display-message", "-p"];
-    if (tmuxPane) args.push("-t", tmuxPane);
-    args.push("#S\t#I");
-    const text = moshiCommandOutput("tmux", args, 200).trim();
-    if (text) {
-      const parts = text.split("\t", 2);
-      tmuxSession = parts[0] ?? "";
-      tmuxWindow = parts[1] ?? "";
-    }
-  }
-  const zellijSession = process.env.ZELLIJ_SESSION_NAME ?? "";
-  const zellijPane = process.env.ZELLIJ_PANE_ID ?? "";
-  const inHerdr = process.env.HERDR_ENV === "1";
-  const terminalKind = tmuxSession
-    ? "tmux"
-    : inHerdr
-      ? "herdr"
-      : process.env.ZELLIJ || zellijSession || zellijPane
-        ? "zellij"
-        : "";
-  moshiTerminalCache = {
-    terminalKind,
-    tmuxSession,
-    tmuxWindow,
-    tmuxPane,
-    tmuxSocket,
-    zellijSession,
-    zellijPane,
-    herdrSession: inHerdr ? (process.env.HERDR_SESSION ?? "") : "",
-    herdrPane: inHerdr ? (paneId ?? "") : "",
-    herdrWorkspaceId: inHerdr ? (process.env.HERDR_WORKSPACE_ID ?? "") : "",
-    herdrTabId: inHerdr ? (process.env.HERDR_TAB_ID ?? "") : "",
-  };
-  return moshiTerminalCache;
-}
-
-const moshiChildCache = new Map();
-
-// A Pi session created by fork/clone/newSession carries a parent in its
-// transcript header; those stay out of the Moshi inbox (the managed hook
-// applied the same rule). An unreadable or half-written header is retried on
-// the next call.
-function moshiSessionIsChild(file) {
-  if (!file) return false;
-  const cached = moshiChildCache.get(file);
-  if (cached !== undefined) return cached;
-  let fd;
-  try {
-    fd = fs.openSync(file, "r");
-  } catch {
-    return false;
-  }
-  let child = false;
-  try {
-    const buffer = Buffer.alloc(MOSHI_MAX_CHILD_HEADER);
-    const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
-    const text = buffer.subarray(0, read).toString("utf8");
-    const newline = text.indexOf("\n");
-    const header = JSON.parse(newline >= 0 ? text.slice(0, newline) : text);
-    const parent = header?.parentSession ?? header?.parentSessionId;
-    child = typeof parent === "string" && parent.length > 0;
-  } catch {
-    return false;
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch { /* best effort: a failure here is non-fatal */ }
-  }
-  moshiChildCache.set(file, child);
-  return child;
-}
-
-let moshiFlagCache = { key: "", enabled: false };
-
-function moshiEnabled() {
-  const path = moshiFlagPath();
-  try {
-    const stat = fs.statSync(path);
-    // Identity, not just mtime: a rewrite that lands inside the same timestamp
-    // tick (or on a coarse or network filesystem) must still flip the gate. A
-    // stale "enabled" is exactly the notification the user asked not to get.
-    const key = `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
-    if (key === moshiFlagCache.key) return moshiFlagCache.enabled;
-    moshiFlagCache = { key, enabled: moshiFlagEnabled(path) };
-  } catch {
-    moshiFlagCache = { key: "", enabled: false };
-  }
-  return moshiFlagCache.enabled;
-}
-
-function moshiFirstString(...values) {
-  for (const value of values) {
-    if (typeof value === "string" && value.length > 0) return value;
-  }
-  return "";
-}
-
-function moshiModelLabel(model) {
-  if (!isRecord(model)) return "";
-  return moshiFirstString(model.displayName, model.display_name, model.name, model.id, model.modelId);
-}
-
-function moshiContextRemaining(ctx) {
-  let usage;
-  try {
-    const call = ctx?.getContextUsage;
-    if (typeof call !== "function") return undefined;
-    usage = call.call(ctx);
-  } catch {
-    return undefined;
-  }
-  if (typeof usage?.percent !== "number" || !Number.isFinite(usage.percent)) return undefined;
-  return Math.max(1, Math.min(100, Math.round(100 - usage.percent)));
-}
-
-// Visible project name for the notification copy: the multiplexer session
-// name when there is one, else the cwd basename, else `Gentle`. Never a full
-// path.
-function moshiProjectName(cwd, terminal) {
-  const trimmed = typeof cwd === "string" ? cwd.replace(/[\\/]+$/, "") : "";
-  const at = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  const base = at >= 0 ? trimmed.slice(at + 1) : trimmed;
-  return terminal.tmuxSession || terminal.herdrSession || terminal.zellijSession || base || "Gentle";
-}
-
-// Last-finished task label for the finish notification body: the most
-// recently completed/cancelled record, sanitized like advisory labels and
-// bounded so a notification (history, lock screen) never carries ids,
-// paths, or prompt content. Undefined when no terminal record exists (the
-// fallback body covers a session with no tracked tasks).
-function lastFinishedLabel(taskMap) {
-  let bestLabel;
-  let bestAt = -1;
-  if (taskMap instanceof Map) {
-    for (const task of taskMap.values()) {
-      if (task?.status !== "completed" && task?.status !== "cancelled") continue;
-      if (typeof task?.label !== "string" || task.label.length === 0) continue;
-      if (typeof task.at !== "number" || task.at < bestAt) continue;
-      bestAt = task.at;
-      bestLabel = task.label;
-    }
-  }
-  if (bestLabel === undefined) return undefined;
-  const clean = bestLabel.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim().slice(0, 80);
-  return clean || undefined;
-}
-
-// ---------------------------------------------------------------------------
-// `/herdr-gentle:customize`: three categories, offered in the floating panel
-// shaped like Gentle Shell's own card (odd/tasks/restore-customize-panel.md T1;
-// odd/tasks/customize-parity-done-idle.md T1/T3; odd/tasks/theme-sync.md T3).
-//
-// The command is registered BEFORE the `enabled()` gate in the factory below,
-// so it stays reachable from a plain Pi session outside a Herdr pane; the
-// producer itself still needs a pane. The switches are:
-//
-// - Sidebar agent rows. The marked `[ui.sidebar.agents.rows_by_agent]` block
-//   belongs to the Herdr plugin's own `bin/configure.js`, which is installed as
-//   its own package, so this command only drives it — `--check` to read the
-//   current state, `--apply --reload` / `--uninstall --reload` to change it —
-//   and re-reads `--check` as the completion proof instead of trusting an exit
-//   code. This file never edits the Herdr config itself.
-// - Moshi notifications. The flag file plus, while `extensions/moshi-hooks.ts`
-//   is installed, the `-extensions/moshi-hooks.ts` exclusion in Pi's
-//   settings.json, so the Moshi-managed hook cannot notify in parallel.
-//   Enabling runs the `moshi-hook` prerequisite gate first (exact-name PATH scan
-//   plus `moshi-hook status --json` reporting `paired: true`); a refusal writes
-//   nothing at all. Disabling skips the gate and stays unconditional. A Pi
-//   reload is requested only when the settings entry actually changed, because
-//   that entry is the only part that waits for the next Pi extension load.
-// - Theme sync. `lib/theme-store.js` holds the one persisted document
-//   (`gentle-theme.json`): whether Herdr follows the theme active in Pi (S1/S2)
-//   and, with the sync off, the one theme the user pinned (S4). The toggle
-//   writes that document and needs NO Pi reload — the palette lives in Herdr,
-//   not in this extension — and the theme row lists `ctx.ui.getAllThemes()`
-//   while refusing to change anything as long as the stored sync is on.
-//
-// No argument opens the recovered panel from lib/customize-panel.js through
-// `ctx.ui.custom` with the overlay options the former implementation pinned;
-// Enter runs the same apply path the plain `ctx.ui.select` menu uses, and that
-// menu remains the fallback when the TUI helpers or `ctx.ui.custom` are
-// unavailable. The removed `Plugin tools` and `Reset` sections and the
-// cross-extension provider slot are deliberately NOT restored: they switched
-// worktree/ODD/issues surfaces this package no longer contains.
-//
-// With gentle-shell-bridge present the same four options are ALSO served as the
-// `Herdr` page of Gentle Shell's own `/gentle:customize` menu (see
-// `registerCustomizePage` below). The page is additive: this command is
-// registered unconditionally, exactly as before, and the apply path is shared.
-// ---------------------------------------------------------------------------
-
-const CUSTOMIZE_TITLE = "Customize · Herdr Gentle Shell";
-const CUSTOMIZE_SIDEBAR_LABEL = "Sidebar agent rows";
-const CUSTOMIZE_MOSHI_LABEL = "Moshi notifications";
-const CUSTOMIZE_THEME_SYNC_LABEL = "Theme sync";
-const CUSTOMIZE_THEME_LABEL = "Gentle Shell theme";
-const CUSTOMIZE_ON = "On";
-const CUSTOMIZE_OFF = "Off";
-
-// The theme picker's "no theme assigned" entry. It is deliberately NOT `Off`:
-// `Off` is the label the panel paints for a stored `null`
-// (THEME_OFF_LABEL in lib/theme-projection.js), and a Pi theme may legitimately
-// be named `Off`. Reusing that spelling as the sentinel would make such a theme
-// unpinnable, because selecting it would read as "clear the pin".
-const CUSTOMIZE_THEME_UNASSIGN = "Off (no theme assigned)";
-
-// The theme setting's STRUCTURAL option ids from `lib/customize-panel.js`. They
-// are never labels: `none` is the "no theme assigned" choice and `theme:<name>`
-// a real theme, so an installed theme literally called `None` or `Off` keeps its
-// own option and stays pinnable.
-const CUSTOMIZE_THEME_SETTING_ID = "theme";
-const CUSTOMIZE_THEME_NONE_OPTION_ID = "none";
-const CUSTOMIZE_THEME_OPTION_PREFIX = "theme:";
-const THEME_SYNC_ON_TEXT = "Theme sync on; Herdr's palette follows the theme active in Pi.";
-const THEME_SYNC_OFF_TEXT = "Theme sync off; Herdr keeps the palette it was last given.";
-// The refusal keeps S4's promise: the pinned theme is only available while the
-// sync is off, so a stored sync turns the row into a no-op with a reason.
-const THEME_SYNC_REFUSED_TEXT = "Turn Theme sync off to pick a specific theme.";
-const THEME_LIST_UNAVAILABLE_TEXT =
-  "Could not read Pi's theme list (this host exposes no getAllThemes()); nothing was changed.";
-// The page's OWN apply-time notice, for a catalogue it could read when it built
-// its rows and cannot read now. It deliberately does not reuse the sentence
-// above: that one says the host exposes no `getAllThemes()`, which is a
-// different fact and stays untouched for the command and the panel (S2).
-const THEME_LIST_UNREADABLE_AT_APPLY_TEXT =
-  "Could not read Pi's theme list at apply time; nothing was changed.";
-const THEME_STORE_UNAVAILABLE_TEXT =
-  "Could not reach the theme store (lib/theme-store.js is unavailable); nothing was changed.";
-
-// S4 (odd/tasks/herdr-customize-page.md): `/herdr-gentle:customize` is registered
-// unconditionally (S1), so it always exists and every message that sends the user
-// back to the four options names it — byte for byte the text `865d360` shipped.
-// No string is surface-dependent: the page added beside the command changes no
-// wording, and a message never points at a menu that may be absent.
-
-// The Moshi settings entry waits for the next Pi extension load. A customize ROW
-// has no reload handle (the bridge hands `action` only inline helpers), so the
-// page writes the exclusion and asks for a restart instead of promising a reload
-// it cannot perform. The command and the panel keep reloading immediately.
-const MOSHI_RESTART_TEXT = "Restart Pi so the new Moshi hook exclusion takes effect.";
-
-// The former panel's geometry and overlay options, unchanged. The helpers
-// module (@earendil-works/pi-tui) is resolved lazily through the injectable
-// seam below so registering the extension never depends on it and tests can
-// stub measurement and key matching.
-const CUSTOMIZE_OVERLAY_OPTIONS = {
-  overlay: true,
-  overlayOptions: { anchor: "center", width: "70%", minWidth: 60, maxHeight: "85%" },
-};
-// The overlay caps its own box at `maxHeight` of the terminal, so the panel's
-// row budget is that box and never the whole terminal: a card taller than the
-// box is clipped by the host, and the pointer would then hit-test rows the user
-// cannot see (the reported "the switch never changes" bug).
-const CUSTOMIZE_OVERLAY_MAX_HEIGHT = 0.85;
-let customizeTuiLoader = () => import("@earendil-works/pi-tui");
-
-export function setCustomizeTuiLoader(loader) {
-  customizeTuiLoader = loader;
-}
-
-// The panel and the theme store live in lib/, resolved relative to this file in
-// the installed package. Tests load a copy from a temp directory and point the
-// documented override at the real lib dir. A single-file deployment (the
-// installed copy or symlink without sibling helpers) has neither module, so the
-// panel loader returns null (keeping the plain menu below) and the theme store
-// reports `ok: false`, which the panel paints as `Unknown` instead of guessing.
-function customizeLibDir() {
-  const override = process.env.GENTLE_CUSTOMIZE_LIB_DIR;
-  return typeof override === "string" && override.length > 0
-    ? override
-    : join(dirname(fileURLToPath(import.meta.url)), "..", "lib");
-}
-
-function customizePanelModule() {
-  try {
-    return nodeRequire(join(customizeLibDir(), "customize-panel.js"));
-  } catch {
-    return null;
-  }
-}
-
-// The bridge row builder (lib/customize-rows.js, odd/tasks/herdr-customize-page.md
-// T1). Loaded lazily beside the panel module and for the same reason: an
-// installed copy without the sibling library keeps every other surface working
-// and answers no page instead of failing this extension.
-function customizeRowsModule() {
-  try {
-    return nodeRequire(join(customizeLibDir(), "customize-rows.js"));
-  } catch {
-    return null;
-  }
-}
-
-function themeStoreModule() {
-  try {
-    return nodeRequire(join(customizeLibDir(), "theme-store.js"));
-  } catch {
-    return null;
-  }
-}
-
-// Never throws: an unreadable decision is `ok: false` with the inert defaults,
-// so the panel shows `Unknown` and the apply path refuses instead of writing a
-// value nobody chose (S7).
-function readCustomizeThemeState() {
-  const inert = { ok: false, sync: false, theme: null, updatedAt: null };
-  const store = themeStoreModule();
-  if (!store || typeof store.readThemeState !== "function") return inert;
-  try {
-    const state = store.readThemeState(process.env);
-    return isRecord(state) ? state : inert;
-  } catch (error) {
-    return { ...inert, error: `could not read the theme state: ${error?.message ?? error}` };
-  }
-}
-
-// S2: the panel lists Pi's own themes, so the extension reads them from the
-// host instead of shipping a copy. `null` means "this host exposes no list" and
-// the panel says so with one note instead of showing an empty picker.
-function readHostThemeNames(ctx) {
-  const listThemes = ctx?.ui?.getAllThemes;
-  if (typeof listThemes !== "function") return null;
-  try {
-    return themeNames(listThemes.call(ctx.ui));
-  } catch {
-    return null;
-  }
-}
-
-// S6: a theme's preview is a swatch in THAT theme's colours, taken from the
-// theme object the host hands back. The raw SGR is deliberate and lives only
-// here: the panel is a plain CommonJS module with no host colour API, and
-// falling back to the active theme would show a palette the user did not pick.
-// An unreadable theme throws, and the panel renders `Preview unavailable`.
-//
-// The background token is `selectedBg`, NEVER `accent`: Pi's `Theme.getBgAnsi`
-// throws `Unknown theme color: accent` because `accent` is a FOREGROUND token
-// (`theme-tokens.d.ts`: `accent` has `slot: "foreground"`; only `selectedBg`,
-// `searchMatchBg`, `userMessageBg`, `customMessageBg`, `toolPendingBg`,
-// `toolSuccessBg` and `toolErrorBg` are background tokens). Pi 1.6.0's built-in
-// catalogue is `system`, `dark` and `light`, and all three answer `selectedBg`,
-// so their swatches render again; the text side stays on the `text` foreground
-// token, which the same themes answer. A theme that throws for either, or
-// answers a non-string, still throws here and both surfaces paint
-// `Preview unavailable`.
-function themePreviewFactory(ctx) {
-  const getTheme = ctx?.ui?.getTheme;
-  if (typeof getTheme !== "function") return null;
-  return (name) => {
-    let theme;
-    try {
-      theme = getTheme.call(ctx.ui, name);
-    } catch {
-      theme = null;
-    }
-    if (!theme) throw new Error(`Theme ${name} is unavailable.`);
-    if (typeof theme.name === "string" && theme.name !== name) {
-      throw new Error(`Theme ${name} is unavailable.`);
-    }
-    const background = typeof theme.getBgAnsi === "function" ? theme.getBgAnsi("selectedBg") : undefined;
-    const text = typeof theme.getFgAnsi === "function" ? theme.getFgAnsi("text") : undefined;
-    if (typeof background !== "string" || typeof text !== "string") {
-      throw new Error(`Theme ${name} exposes no palette escapes.`);
-    }
-    // The upstream sample: a background block then the sample text. The words are
-    // painted OVER the theme's own background — no reset between the chip and
-    // them — because that is the pairing every theme is designed to keep
-    // readable. A reset there dropped the words onto the user's AMBIENT terminal
-    // background (the verifier measured 1.62:1 for `light` on a #141414 terminal
-    // and 1.22:1 for `dark` on #fafafa). `system` keeps working: its `selectedBg`
-    // is the terminal's default background and its `text` the default foreground.
-    return { title: "source palette", sample: `${background}  ${text}Aa  sample text\x1b[0m` };
-  };
-}
-
-function customizePanelModel(ctx) {
-  const panel = customizePanelModule();
-  if (!panel) return null;
-  return panel.customizePanelModel({
-    sidebar: sidebarRowsState().state,
-    moshi: moshiFlagEnabled(moshiFlagPath()) ? "on" : "off",
-    // The cheap, subprocess-free probe: both customize surfaces are built from this model on every
-    // menu build, so "installed" has to answer from the PATH scan and never from `moshi-hook status`.
-    moshiInstalled: resolveMoshiHook() !== null,
-    theme: readCustomizeThemeState(),
-    themeNames: readHostThemeNames(ctx),
-    themePreview: themePreviewFactory(ctx),
-  });
-}
-
-// bin/configure.js lives in the Herdr plugin (installed as its own package), so
-// the Pi side resolves that root exactly like lib/gentle-sidebar.js does:
-// read-only `herdr plugin list --json`, with GENTLE_HERDR_PLUGIN_ROOT as the
-// documented override for isolated runs. The active (renamed) id is queried
-// first; a zero match falls through to one explicit lookup by the retired id.
-// Ambiguous roots fail closed on either id.
-const HERDR_PLUGIN_ACTIVE_ID = "herdr-gentle-shell";
-const HERDR_PLUGIN_LEGACY_ID = "herdr-gentle-agents";
-
-function herdrPluginRoots(id) {
-  let result;
-  try {
-    result = spawnSync(
-      process.env.HERDR_BIN_PATH || "herdr",
-      ["plugin", "list", "--plugin", id, "--json"],
-      { encoding: "utf8", timeout: 15000, windowsHide: true },
-    );
-  } catch (error) {
-    return { ok: false, note: `could not resolve the installed plugin root: ${error?.message ?? error}.` };
-  }
-  if (result.error) {
-    return { ok: false, note: `could not resolve the installed plugin root: ${result.error.message}.` };
-  }
-  if (result.status !== 0) {
-    return { ok: false, note: `could not resolve the installed plugin root (plugin list exited ${result.status}).` };
-  }
-  try {
-    const doc = JSON.parse(result.stdout || "");
-    const arr = (doc && doc.result && doc.result.plugins) || doc.plugins || [];
-    if (!Array.isArray(arr)) throw new Error("no plugins array");
-    const hits = arr.filter((p) => p && (p.plugin_id === id || p.id === id));
-    const roots = [...new Set(hits.map((hit) => hit.plugin_root).filter((root) => typeof root === "string" && root.length > 0))];
-    return { ok: true, roots };
-  } catch (error) {
-    return { ok: false, note: `could not resolve the installed plugin root: malformed plugin list (${error?.message ?? error}).` };
-  }
-}
-
-function checkConfigureScript(roots) {
-  if (roots.length !== 1 || !pathIsAbsolute(roots[0])) {
-    const why = roots.length === 0 ? "no match" : "ambiguous or non-absolute";
-    return { ok: false, note: `could not resolve the installed plugin root (${why}).` };
-  }
-  const script = join(roots[0], "bin", "configure.js");
-  if (!fs.existsSync(script)) {
-    return { ok: false, note: `could not resolve the installed plugin root (${roots[0]} has no bin/configure.js).` };
-  }
-  return { ok: true, script };
-}
-
-function resolveConfigureScript() {
-  const override = process.env.GENTLE_HERDR_PLUGIN_ROOT;
-  if (typeof override === "string" && override.length > 0) {
-    return { ok: true, script: join(resolvePath(override), "bin", "configure.js") };
-  }
-  const active = herdrPluginRoots(HERDR_PLUGIN_ACTIVE_ID);
-  if (!active.ok) return active;
-  if (active.roots.length > 0) return checkConfigureScript(active.roots);
-  const legacy = herdrPluginRoots(HERDR_PLUGIN_LEGACY_ID);
-  if (!legacy.ok) return legacy;
-  if (legacy.roots.length > 0) return checkConfigureScript(legacy.roots);
-  return { ok: false, note: `could not resolve the installed plugin root (no match for ${HERDR_PLUGIN_ACTIVE_ID} or ${HERDR_PLUGIN_LEGACY_ID}).` };
-}
-
-// Fixed argv, no shell, bounded time. `--check` output is only used to explain a
-// refusal, so it is trimmed and capped.
-function runConfigureScript(script, op, reload) {
-  const args = [script, op];
-  if (reload) args.push("--reload");
-  let result;
-  try {
-    result = spawnSync(process.execPath, args, { encoding: "utf8", timeout: 60000, windowsHide: true });
-  } catch (error) {
-    return { exit: -1, output: `configure ${op} could not start: ${error?.message ?? error}.` };
-  }
-  if (result.error) {
-    return { exit: -1, output: `configure ${op} could not start: ${result.error.message}.` };
-  }
-  const output = `${result.stdout || ""}${result.stderr || ""}`.trim().slice(0, 300);
-  return { exit: result.status, output };
-}
-
-// `--check` verdict: 0 = managed rows present and current, 1 = absent (needs
-// --apply), anything else = refuse (unmanaged override, unreadable config).
-function readSidebarRows(script) {
-  const ran = runConfigureScript(script, "--check", false);
-  if (ran.exit === 0) return { state: "on", output: ran.output };
-  if (ran.exit === 1) return { state: "off", output: ran.output };
-  return { state: "unknown", output: ran.output };
-}
-
-// Never throws: an unresolvable plugin root or an inconclusive check reports
-// `unknown` instead of guessing, and nothing is written by a read.
-function sidebarRowsState() {
-  const resolved = resolveConfigureScript();
-  if (!resolved.ok) return { state: "unknown", note: resolved.note };
-  return readSidebarRows(resolved.script);
-}
-
-async function applySidebarRows(want) {
-  const verb = want ? "enable" : "disable";
-  const target = want ? "on" : "off";
-  const resolved = resolveConfigureScript();
-  if (!resolved.ok) {
-    return { changed: false, needsReload: false, level: "error", text: `Could not ${verb} the sidebar agent rows: ${resolved.note}` };
-  }
-  const before = readSidebarRows(resolved.script);
-  if (before.state === target) {
-    return {
-      changed: false,
-      needsReload: false,
-      level: "info",
-      text: `Sidebar agent rows already ${target === "on" ? "enabled" : "disabled"}; nothing was changed.`,
-    };
-  }
-  const ran = runConfigureScript(resolved.script, want ? "--apply" : "--uninstall", true);
-  const after = readSidebarRows(resolved.script);
-  if (after.state !== target) {
-    const detail = ran.exit !== 0
-      ? `configure exited ${ran.exit}${ran.output ? `: ${ran.output}` : "."}`
-      : `configure reported success but the managed rows are still ${after.state}.`;
-    return { changed: false, needsReload: false, level: "error", text: `Could not ${verb} the sidebar agent rows: ${detail} Nothing was changed.` };
-  }
-  return {
-    changed: true,
-    needsReload: false,
-    level: "info",
-    text: want
-      ? "Sidebar agent rows enabled; the managed block is in place and Herdr reloaded its config."
-      : "Sidebar agent rows disabled; the managed block is gone and Herdr reloaded its config.",
-  };
-}
-
-// Moshi flag + exclusion. Both helpers mirror what the Moshi switch needs and
-// nothing else: the flag file is re-read per event, the settings entry is the
-// only edit that waits for the next Pi load.
-const MOSHI_HOOKS_REL = "extensions/moshi-hooks.ts";
-const MOSHI_EXCLUSION_ENTRY = "-extensions/moshi-hooks.ts";
-
-function writeMoshiFlag(path, enabled) {
-  fs.mkdirSync(dirname(path), { recursive: true });
-  fs.writeFileSync(path, `${JSON.stringify({ enabled, updatedAt: new Date().toISOString() })}\n`);
-}
-
-function piAgentDir() {
-  const env = process.env;
-  const selected = env.GENTLE_PI_AGENT_HOME ?? env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-  if (selected === "~") return homedir();
-  if (selected.startsWith("~/")) return join(homedir(), selected.slice(2));
-  return selected;
-}
-
-function moshiHooksPath() {
-  return join(piAgentDir(), "extensions", "moshi-hooks.ts");
-}
-
-function piSettingsPath() {
-  return join(piAgentDir(), "settings.json");
-}
-
-// Fail closed: null means "do not touch it" (unreadable, invalid JSON, a
-// non-object document, or an `extensions` value that is not a list of strings).
-// A missing file yields an empty document, exactly like Pi.
-function readSettingsDoc(path) {
-  let raw;
-  try {
-    raw = fs.readFileSync(path, "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return { doc: {}, exists: false };
-    return null;
-  }
-  let doc;
-  try {
-    doc = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
-  } catch {
-    return null;
-  }
-  if (!isRecord(doc)) return null;
-  if (doc.extensions !== undefined && !Array.isArray(doc.extensions)) return null;
-  if (Array.isArray(doc.extensions) && doc.extensions.some((entry) => typeof entry !== "string")) return null;
-  return { doc, exists: true };
-}
-
-// Atomic and mode-preserving. A symlinked settings.json keeps pointing at its
-// target because the temp file is created next to the resolved target.
-function writeSettingsDoc(path, doc) {
-  let target = path;
-  try {
-    target = fs.realpathSync(path);
-  } catch {
-    // Missing or dangling: write where the path points.
-  }
-  let mode = 0o600;
-  try {
-    mode = fs.statSync(target).mode & 0o777;
-  } catch {
-    // Fresh file.
-  }
-  const temp = join(dirname(target), `.settings.json.gentle-${randomUUID().slice(0, 8)}.tmp`);
-  try {
-    fs.writeFileSync(temp, `${JSON.stringify(doc, null, 2)}\n`, { mode });
-    fs.renameSync(temp, target);
-  } catch (error) {
-    try {
-      fs.rmSync(temp, { force: true });
-    } catch { /* best effort: a failure here is non-fatal */ }
-    throw error;
-  }
-}
-
-function moshiExclusionPresent() {
-  const loaded = readSettingsDoc(piSettingsPath());
-  if (loaded === null) return null;
-  const list = Array.isArray(loaded.doc.extensions) ? loaded.doc.extensions : [];
-  return list.includes(MOSHI_EXCLUSION_ENTRY);
-}
-
-// Only ever appends or removes the exact entry, preserving every other key,
-// value and entry. Both directions are gated on the Moshi-managed hook
-// existing: with no hook file there is nothing to exclude, so settings.json is
-// never touched.
-function setMoshiExclusion(want) {
-  if (!fs.existsSync(moshiHooksPath())) {
-    return { ok: true, note: `${MOSHI_HOOKS_REL} is not installed; settings.json untouched.` };
-  }
-  const settings = piSettingsPath();
-  const loaded = readSettingsDoc(settings);
-  if (loaded === null) {
-    return { ok: false, note: `could not update ${settings}: unreadable or invalid JSON.` };
-  }
-  const list = Array.isArray(loaded.doc.extensions) ? loaded.doc.extensions : [];
-  const present = list.includes(MOSHI_EXCLUSION_ENTRY);
-  if (want === present) {
-    return { ok: true, note: want ? "exclusion already present." : "no exclusion to remove." };
-  }
-  const next = want
-    ? [...list, MOSHI_EXCLUSION_ENTRY]
-    : list.filter((entry) => entry !== MOSHI_EXCLUSION_ENTRY);
-  try {
-    writeSettingsDoc(settings, { ...loaded.doc, extensions: next });
-  } catch (error) {
-    return { ok: false, note: `could not write ${settings}: ${error?.message ?? error}.` };
-  }
-  return { ok: true, note: want ? `added ${MOSHI_EXCLUSION_ENTRY}.` : `removed ${MOSHI_EXCLUSION_ENTRY}.` };
-}
-
-// Moshi enable prerequisites. Before the switch flips to On: (a) `moshi-hook`
-// resolves on PATH by exact name (join + stat, never a shell), and (b)
-// `moshi-hook status --json` (fixed argv, short timeout) reports a top-level
-// `paired: true`. Pairing is what lets a notification reach the phone; only the
-// `paired` flag is read, never a token. Either check missing refuses with one
-// message naming the fix and changes NOTHING: no flag write, no settings write,
-// no exclusion entry, no reload, and the switch stays Off. The `pi` hooks entry
-// is deliberately NOT required — enabling excludes `extensions/moshi-hooks.ts`
-// on purpose, so this plugin is the single notifier.
-const MOSHI_BIN_NAME = "moshi-hook";
-const MOSHI_STATUS_ARGS = ["status", "--json"];
-const MOSHI_STATUS_TIMEOUT_MS = 5000;
-
-function resolveMoshiHook() {
-  const names = process.platform === "win32"
-    ? ["moshi-hook.exe", "moshi-hook.cmd", "moshi-hook.bat", MOSHI_BIN_NAME]
-    : [MOSHI_BIN_NAME];
-  const pathEnv = process.env.PATH ?? "";
-  for (const dir of String(pathEnv).split(pathDelimiter)) {
-    if (!dir) continue;
-    for (const name of names) {
-      const candidate = join(dir, name);
-      try {
-        if (fs.statSync(candidate).isFile()) return candidate;
-      } catch {
-        // Unreadable entries never decide; keep scanning.
-      }
-    }
-  }
-  return null;
-}
-
-function runMoshiStatus(cliPath) {
-  let result;
-  try {
-    result = spawnSync(cliPath, [...MOSHI_STATUS_ARGS], {
-      encoding: "utf8",
-      timeout: MOSHI_STATUS_TIMEOUT_MS,
-      windowsHide: true,
-    });
-  } catch {
-    return { ok: false, reason: "spawn-failed" };
-  }
-  if (!result || result.status !== 0) {
-    return { ok: false, reason: "non-zero-exit", status: result ? result.status : null };
-  }
-  const out = typeof result.stdout === "string" ? result.stdout.trim() : "";
-  if (!out) return { ok: false, reason: "unparseable" };
-  let doc;
-  try {
-    doc = JSON.parse(out);
-  } catch {
-    return { ok: false, reason: "unparseable" };
-  }
-  if (!isRecord(doc)) return { ok: false, reason: "missing-field" };
-  if (doc.paired !== true) return { ok: false, reason: doc.paired === false ? "not-paired" : "missing-field" };
-  return { ok: true };
-}
-
-function moshiMissingCliText() {
-  return "Moshi notifications cannot be enabled: the `moshi-hook` CLI was not found on PATH; install the Moshi CLI, then re-apply On from /herdr-gentle:customize.";
-}
-
-function moshiNotPairedText() {
-  return "Moshi notifications cannot be enabled: `moshi-hook status --json` reports paired:false (this device is not paired); run `moshi-hook pair --token <pairing-token>`, then re-apply On from /herdr-gentle:customize.";
-}
-
-function moshiStatusFailedText(reason, status) {
-  let detail = "could not be run";
-  if (reason === "non-zero-exit") detail = `exited with status ${status ?? "unknown"}`;
-  else if (reason === "unparseable") detail = "produced no parseable JSON";
-  else if (reason === "missing-field") detail = "reported no paired flag";
-  return `Moshi notifications cannot be enabled: \`moshi-hook status --json\` did not confirm pairing (${detail}); make sure the Moshi CLI is installed and paired (\`moshi-hook pair --token <pairing-token>\`), then re-apply On from /herdr-gentle:customize.`;
-}
-
-function checkMoshiEnablePrereqs() {
-  let cliPath = null;
-  try {
-    cliPath = resolveMoshiHook();
-  } catch {
-    cliPath = null;
-  }
-  if (typeof cliPath !== "string" || cliPath.length === 0) return { ok: false, text: moshiMissingCliText() };
-  let status;
-  try {
-    status = runMoshiStatus(cliPath);
-  } catch {
-    status = { ok: false, reason: "spawn-failed" };
-  }
-  if (status && status.ok === true) return { ok: true, cliPath };
-  if (status && status.reason === "not-paired") return { ok: false, text: moshiNotPairedText() };
-  const reason = status && typeof status.reason === "string" ? status.reason : "spawn-failed";
-  return { ok: false, text: moshiStatusFailedText(reason, status ? status.status : null) };
-}
-
-function applyMoshiNotifications(want) {
-  const file = moshiFlagPath();
-  const current = moshiFlagEnabled(file);
-  if (current === want) {
-    return {
-      changed: false,
-      needsReload: false,
-      level: "info",
-      text: `Moshi notifications already ${want ? "on" : "off"}; nothing was changed.`,
-    };
-  }
-  if (want) {
-    // The gate runs before any write, so a refusal leaves the flag, the
-    // settings file and the exclusion exactly as found.
-    const gate = checkMoshiEnablePrereqs();
-    if (!gate || gate.ok !== true) {
-      return {
-        changed: false,
-        needsReload: false,
-        level: "error",
-        text: (gate && typeof gate.text === "string" && gate.text) || moshiStatusFailedText("spawn-failed", null),
-      };
-    }
-  }
-  const exclusionBefore = moshiExclusionPresent();
-  try {
-    writeMoshiFlag(file, want);
-  } catch (error) {
-    return { changed: false, needsReload: false, level: "error", text: `Could not write ${file}: ${error?.message ?? error}; nothing was changed.` };
-  }
-  let exclusion;
-  try {
-    exclusion = setMoshiExclusion(want);
-  } catch (error) {
-    exclusion = { ok: false, note: `could not update the Moshi hook exclusion: ${error?.message ?? error}.` };
-  }
-  const exclusionAfter = moshiExclusionPresent();
-  return {
-    changed: true,
-    needsReload: exclusionBefore !== exclusionAfter,
-    level: exclusion.ok === false ? "error" : "info",
-    text: `Moshi notifications ${want ? "enabled" : "disabled"}. ${exclusion.note}`,
-  };
-}
-
-// One apply path for both switches: notify once with the verdict and reload Pi
-// only when the Moshi settings entry actually changed. The theme switch never
-// reloads: the palette it writes belongs to Herdr, so a Pi reload would only
-// restart the extension for nothing.
-async function applyCustomizeSwitch(id, value, ctx, options = {}) {
-  const want = value === "on";
-  const result = id === "sidebar"
-    ? await applySidebarRows(want)
-    : id === "theme-sync"
-      ? applyThemeSync(want)
-      : applyMoshiNotifications(want);
-  const notify = ctx?.ui?.notify;
-  // The reload sentence is a PROMISE about what happens next, so it is written
-  // from what this surface can actually do. `deferReload` hands the reload to the
-  // caller that mounted the overlay (the card closes first, then it reloads), and
-  // `noReload` is the Gentle Shell customize page, where a row action receives no
-  // ctx and therefore no reload handle: there the only honest sentence is a
-  // restart. Every other combination is the command's own immediate reload.
-  const canReload = options.deferReload !== true && options.noReload !== true
-    && typeof ctx?.reload === "function";
-  const reloadNotice = result.needsReload
-    ? (options.noReload === true ? ` ${MOSHI_RESTART_TEXT}` : " Reloading now to apply the change.")
-    : "";
-  if (typeof notify === "function") notify(`${result.text}${reloadNotice}`, result.level);
-  if (result.needsReload && canReload) await ctx.reload();
-  return result;
-}
-
-// The one-line spelling of the theme state, shared by `status` and the menu
-// fallback so "unknown" can never drift from what the panel shows: an unreadable
-// store names no value at all, and an unassigned theme reads as `none`.
-function themeStateLabels(state) {
-  if (!state || state.ok === false) return { sync: "unknown", theme: "unknown" };
-  const theme = typeof state.theme === "string" && state.theme.length > 0 ? state.theme : "none";
-  return { sync: state.sync === true ? "on" : "off", theme };
-}
-
-function themeStoreWriteError(error) {
-  return `Could not write the theme store: ${error?.message ?? error}; nothing was changed.`;
-}
-
-// S1/S2: the sync flag is the whole toggle, and the theme the user pinned is
-// carried across it untouched, so turning the sync off restores that choice
-// instead of silently unassigning it. Nothing is reloaded.
-function applyThemeSync(want) {
-  const store = themeStoreModule();
-  if (!store || typeof store.writeThemeState !== "function") {
-    return { changed: false, needsReload: false, level: "error", text: THEME_STORE_UNAVAILABLE_TEXT };
-  }
-  const state = readCustomizeThemeState();
-  // An unreadable document is written over rather than blocked on (the same
-  // repair the sidebar switch offers), but an already-correct flag still reports
-  // "already" instead of rewriting the file.
-  const current = state.sync === true;
-  if (current === want) {
-    return {
-      changed: false,
-      needsReload: false,
-      level: "info",
-      text: `Theme sync already ${want ? "on" : "off"}; nothing was changed.`,
-    };
-  }
-  try {
-    store.writeThemeState(process.env, { sync: want, theme: state.theme ?? null });
-  } catch (error) {
-    return { changed: false, needsReload: false, level: "error", text: themeStoreWriteError(error) };
-  }
-  return {
-    changed: true,
-    needsReload: false,
-    level: "info",
-    text: want ? THEME_SYNC_ON_TEXT : THEME_SYNC_OFF_TEXT,
-  };
-}
-
-// `ctx.ui.getAllThemes()` documents `{ name, path }` records; a plain string list
-// is accepted too. A malformed entry is skipped instead of failing the whole
-// list. S2 keeps Pi's OWN order (the list the user sees in /settings), drops the
-// names that are paths rather than themes (`/` in the name, as upstream does) and
-// deduplicates, so one theme is never offered twice.
-function themeNames(themes) {
-  if (!Array.isArray(themes)) return null;
-  const names = [];
-  for (const entry of themes) {
-    const name = typeof entry === "string" ? entry : isRecord(entry) ? entry.name : null;
-    if (typeof name !== "string") continue;
-    const clean = name.trim();
-    if (clean.length === 0 || clean.includes("/")) continue;
-    names.push(clean);
-  }
-  return [...new Set(names)];
-}
-
-// The picker's entries plus the ONE entry that means "unassign". A theme really
-// named like the sentinel moves the sentinel instead of being shadowed, so every
-// theme name stays selectable and only the returned label writes `theme: null`.
-function themeSelectionOptions(names) {
-  let unassign = CUSTOMIZE_THEME_UNASSIGN;
-  let attempt = 2;
-  while (names.includes(unassign)) {
-    unassign = `${CUSTOMIZE_THEME_UNASSIGN} ${attempt}`;
-    attempt += 1;
-  }
-  return { options: [...names, unassign], unassign };
-}
-
-// T10 (odd/tasks/herdr-customize-page.md): a surface that holds its own rows can
-// outlive the catalogue it built them from. Only the Herdr PAGE does: it keeps
-// one row per theme for as long as Gentle Shell shows the menu, while the
-// command's picker reads `getAllThemes()` when it prompts and the mounted panel
-// keeps the 865d360 write. The guard therefore lives on the page's apply path (`applyCustomizePageChoice`), never in the write the command and the
-// panel share (S2).
-//
-// The wording is the notice the theme sync already gives for a stored name this
-// install does not have (`extensions/herdr-theme-sync.ts`, S4): one sentence for
-// one fact, spelled once. A catalogue that cannot be read at all gets the page's
-// own apply-time sentence, because a name nothing verified is never written.
-function themeNotInstalledText(name) {
-  return `The Pi theme "${name}" is not installed, so Herdr's palette was left unchanged; pick an installed theme in /herdr-gentle:customize.`;
-}
-
-// A FRESH read, never the page's row cache: `readHostThemeNames` calls the host
-// accessor again on every call, so the answer describes the install as it is at
-// APPLY time.
-function themeStillInstalled(ctx, name) {
-  const names = readHostThemeNames(ctx);
-  if (names === null) return { ok: false, text: THEME_LIST_UNREADABLE_AT_APPLY_TEXT };
-  return names.includes(name) ? { ok: true, text: null } : { ok: false, text: themeNotInstalledText(name) };
-}
-
-// One write for the pinned theme, shared by the inline panel setting, the Herdr
-// page rows and the `ctx.ui.select` fallback: the refusal, the missing store and
-// a failure all write NOTHING, so the stored document only ever changes to a
-// value the user actually picked (S7). No catalogue check lives here: the
-// command's picker cannot outlive its catalogue, and the page's own guard runs
-// before this call (T10), so neither surface can inherit a new refusal.
-function writeThemeChoice(ctx, name) {
-  const notify = ctx?.ui?.notify;
-  const store = themeStoreModule();
-  if (!store || typeof store.writeThemeState !== "function") {
-    if (typeof notify === "function") notify(THEME_STORE_UNAVAILABLE_TEXT, "warning");
-    return false;
-  }
-  if (readCustomizeThemeState().sync === true) {
-    if (typeof notify === "function") notify(THEME_SYNC_REFUSED_TEXT, "warning");
-    return false;
-  }
-  try {
-    store.writeThemeState(process.env, { sync: false, theme: name });
-  } catch (error) {
-    if (typeof notify === "function") notify(themeStoreWriteError(error), "error");
-    return false;
-  }
-  if (typeof notify === "function") {
-    notify(
-      name === null
-        ? "Gentle Shell theme set to Off; Herdr keeps the palette it was last given."
-        : `Gentle Shell theme set to ${name}.`,
-      "info",
-    );
-  }
-  return true;
-}
-
-// S4: pin one of Pi's themes while the sync is off, through the host's own
-// picker. The refusal, the missing theme list and an empty answer all write
-// NOTHING, so the stored document only ever changes to a value the user picked.
-async function applyThemeSelection(ctx) {
-  const notify = ctx?.ui?.notify;
-  const store = themeStoreModule();
-  if (!store || typeof store.writeThemeState !== "function") {
-    if (typeof notify === "function") notify(THEME_STORE_UNAVAILABLE_TEXT, "warning");
-    return;
-  }
-  if (readCustomizeThemeState().sync === true) {
-    if (typeof notify === "function") notify(THEME_SYNC_REFUSED_TEXT, "warning");
-    return;
-  }
-  const listThemes = ctx?.ui?.getAllThemes;
-  if (typeof listThemes !== "function") {
-    if (typeof notify === "function") notify(THEME_LIST_UNAVAILABLE_TEXT, "warning");
-    return;
-  }
-  let themes;
-  try {
-    themes = listThemes.call(ctx.ui);
-  } catch {
-    themes = null;
-  }
-  const names = themeNames(themes);
-  if (names === null) {
-    if (typeof notify === "function") notify(THEME_LIST_UNAVAILABLE_TEXT, "warning");
-    return;
-  }
-  const select = ctx?.ui?.select;
-  if (typeof select !== "function") return;
-  const picker = themeSelectionOptions(names);
-  let picked;
-  try {
-    // The unassign entry is its own label, never the stored-value label `Off`, so
-    // a theme named `Off` is pinned like any other and a way back to "no theme"
-    // is always offered.
-    picked = await select(CUSTOMIZE_THEME_LABEL, picker.options);
-  } catch {
-    picked = undefined;
-  }
-  // Esc/cancel and an empty answer write nothing at all.
-  if (typeof picked !== "string" || picked.length === 0) return;
-  writeThemeChoice(ctx, picked === picker.unassign ? null : picked);
-}
-
-// The apply path of the menu fallback. The choice names the switch it drives
-// (`switchId`) and the value to apply; that switch id is the only thing read
-// here, so a row can never apply a switch its category does not own. An
-// inconclusive sidebar verdict is never a refusal: choosing On still attempts
-// the repair and reports the apply step's own error, exactly like the baseline
-// menu did. The fallback has no inline theme list, so its theme setting keeps
-// opening the host's picker through `applyThemeSelection`.
-const CUSTOMIZE_SWITCH_IDS = ["sidebar", "moshi", "theme-sync"];
-
-async function applyCustomizeChoice(choice, ctx) {
-  if (!isRecord(choice)) return;
-  const switchId = choice.switchId;
-  const valueId = choice.valueId;
-  if (!CUSTOMIZE_SWITCH_IDS.includes(switchId)) return;
-  if (valueId !== "on" && valueId !== "off") return;
-  await applyCustomizeSwitch(switchId, valueId, ctx);
-}
-
-// The overlay's apply path: it receives the structural ids of the setting and
-// the option the user confirmed, writes through the same functions the menu
-// uses, and answers with a freshly read model so the panel shows the real state
-// instead of guessing it. `close` is only true when Pi must reload: the caller
-// closes the overlay first and reloads after it resolved.
-async function applyCustomizePanel(choice, ctx, options = {}) {
-  const model = () => customizePanelModel(ctx);
-  if (!isRecord(choice)) return { model: model(), close: false, reload: false };
-  const { settingId, optionId } = choice;
-  if (settingId === CUSTOMIZE_THEME_SETTING_ID) {
-    if (optionId === CUSTOMIZE_THEME_NONE_OPTION_ID) writeThemeChoice(ctx, null);
-    else if (typeof optionId === "string" && optionId.startsWith(CUSTOMIZE_THEME_OPTION_PREFIX)) {
-      writeThemeChoice(ctx, optionId.slice(CUSTOMIZE_THEME_OPTION_PREFIX.length));
-    }
-    return { model: model(), close: false, reload: false };
-  }
-  if (!CUSTOMIZE_SWITCH_IDS.includes(settingId)) return { model: model(), close: false, reload: false };
-  if (optionId !== "on" && optionId !== "off") return { model: model(), close: false, reload: false };
-  const result = await applyCustomizeSwitch(
-    settingId,
-    optionId,
-    ctx,
-    options.noReload === true ? { noReload: true } : { deferReload: true },
-  );
-  const reload = Boolean(result && result.needsReload);
-  return { model: model(), close: reload, reload };
-}
-
-// The former plain menu, kept as the fallback when the TUI helpers or
-// `ctx.ui.custom` are unavailable. It reads the same model and applies
-// through the same path as the overlay, and it offers the theme rows too, so
-// theme sync is reachable in a plain terminal.
-async function runCustomizeFallback(ctx) {
-  const select = ctx?.ui?.select;
-  if (typeof select !== "function") return;
-  let picked = null;
-  try {
-    picked = await select(CUSTOMIZE_TITLE, [
-      CUSTOMIZE_SIDEBAR_LABEL,
-      CUSTOMIZE_MOSHI_LABEL,
-      CUSTOMIZE_THEME_SYNC_LABEL,
-      CUSTOMIZE_THEME_LABEL,
-    ]);
-  } catch {
-    picked = undefined;
-  }
-  // Esc/cancel (null or undefined) writes nothing and reloads nothing.
-  if (picked === undefined || picked === null) return;
-  // The theme value is not an On/Off switch: it opens the (already sorted)
-  // theme list itself, so the second prompt below never applies to it.
-  if (picked === CUSTOMIZE_THEME_LABEL) {
-    await applyThemeSelection(ctx);
-    return;
-  }
-  const id = picked === CUSTOMIZE_SIDEBAR_LABEL
-    ? "sidebar"
-    : picked === CUSTOMIZE_MOSHI_LABEL
-      ? "moshi"
-      : picked === CUSTOMIZE_THEME_SYNC_LABEL
-        ? "theme-sync"
-        : null;
-  if (!id) return;
-  const current = id === "sidebar"
-    ? sidebarRowsState().state
-    : id === "theme-sync"
-      ? themeStateLabels(readCustomizeThemeState()).sync
-      : (moshiFlagEnabled(moshiFlagPath()) ? "on" : "off");
-  let choice = null;
-  try {
-    choice = await select(`${picked} (currently ${current})`, [CUSTOMIZE_OFF, CUSTOMIZE_ON]);
-  } catch {
-    choice = undefined;
-  }
-  if (choice !== CUSTOMIZE_ON && choice !== CUSTOMIZE_OFF) return;
-  await applyCustomizeChoice({ switchId: id, valueId: choice === CUSTOMIZE_ON ? "on" : "off" }, ctx);
-}
-
-async function executeCustomize(rawArgs, ctx) {
-  const notify = ctx?.ui?.notify;
-  const raw = String(rawArgs ?? "").trim();
-  const head = (raw.split(/\s+/).filter((part) => part.length > 0)[0] || "").toLowerCase();
-  if (head === "status") {
-    // One read-only line: nothing is written and nothing is reloaded.
-    const sidebar = sidebarRowsState();
-    const moshi = moshiFlagEnabled(moshiFlagPath()) ? "on" : "off";
-    const theme = themeStateLabels(readCustomizeThemeState());
-    if (typeof notify === "function") {
-      notify(
-        `customize status: sidebar=${sidebar.state} moshi=${moshi} theme-sync=${theme.sync} theme=${theme.theme}`,
-        "info",
-      );
-    }
-    return;
-  }
-  if (head !== "") {
-    if (typeof notify === "function") {
-      notify(`Unknown option "${raw}". Use /herdr-gentle:customize or /herdr-gentle:customize status.`, "error");
-    }
-    return;
-  }
-  // The helpers module is loaded lazily, never at registration: a host
-  // without @earendil-works/pi-tui keeps every other surface working and
-  // degrades this command to the menu below.
-  let helpers = null;
-  try {
-    helpers = await customizeTuiLoader();
-  } catch {
-    helpers = null;
-  }
-  if (helpers && ctx?.ui && typeof ctx.ui.custom === "function") {
-    const panel = customizePanelModule();
-    const model = customizePanelModel(ctx);
-    let reloadPending = false;
-    if (panel && model) {
-      try {
-        await ctx.ui.custom(
-          // Theme and terminal rows travel through the real factory arguments:
-          // the card paints with the host theme and clips to the live height.
-          (hostTui, theme, _keybindings, done) => panel.createCustomizePanel({
-            helpers,
-            hostTui,
-            theme,
-            rowsAvailable: () => {
-              try {
-                const rows = hostTui && hostTui.terminal ? hostTui.terminal.rows : undefined;
-                return Number.isFinite(rows)
-                  ? Math.floor(rows * CUSTOMIZE_OVERLAY_MAX_HEIGHT)
-                  : undefined;
-              } catch {
-                return undefined;
-              }
-            },
-            model,
-            // Enter applies in place behind the panel's busy guard: the panel
-            // swaps in the model this reads back and stays open, except when a
-            // reload is needed — then it closes so `ctx.reload()` runs here,
-            // never behind a mounted card.
-            apply: async (request) => {
-              const outcome = await applyCustomizePanel(request, ctx);
-              if (outcome.reload) reloadPending = true;
-              return { model: outcome.model, close: outcome.close };
-            },
-            done,
-          }),
-          CUSTOMIZE_OVERLAY_OPTIONS,
-        );
-      } catch {
-        // A host that rejects the overlay degrades to the menu below.
-        await runCustomizeFallback(ctx);
-        return;
-      }
-      if (reloadPending && typeof ctx.reload === "function") await ctx.reload();
-      return;
-    }
-    await runCustomizeFallback(ctx);
-    return;
-  }
-  await runCustomizeFallback(ctx);
-}
-
-// ---------------------------------------------------------------------------
-// The Gentle Shell customize PAGE (odd/tasks/herdr-customize-page.md T7;
-// specs S1, S2, S4).
-//
-// `/herdr-gentle:customize` is registered in the FACTORY, unconditionally, exactly
-// as on `865d360`. This section ADDS a second surface on top of it: when
-// gentle-shell-bridge answers its handshake, the same four switches also appear as
-// the `Herdr` page of Gentle Shell's own `/gentle:customize` menu. The page never
-// replaces the command — two surfaces coexisting is by design, because Pi gives an
-// extension no way to withdraw a registered command and a bridge with no host menu
-// must never leave the user with none.
-//
-// The bridge is reached as a HANDSHAKE, never a dependency: its object sits at a
-// `Symbol.for` key on `globalThis`, and the key, the schema and the members this
-// file calls are inlined here, so nothing resolves `gentle-shell-bridge` as a
-// module (`examples/bash-card.ts:1214-1244` in that package is the same pattern).
-//
-// WHEN the page appears. `session_start` asks the symbol; when it is absent the
-// page cannot be built yet, so the factory has already subscribed to
-// `BRIDGE_READY_EVENT` and the announce asks again. That covers Pi's load order,
-// which does not guarantee that a configured package's module publishes before a
-// global extension's `session_start`: a late bridge still produces the page. The
-// announce is a notification, never a registry — the symbol stays the authority,
-// so a copy that publishes an incompatible slot announces nothing usable and the
-// gate below answers ABSENT.
-//
-// ONE provider, never two. Registration is guarded by the live provider itself, so
-// a second `session_start`, an announce after a start and a repeated announce all
-// leave exactly one registration; the bridge's bus is never asked twice. The
-// provider is session-scoped and the command is not: only the provider is disposed
-// on session shutdown.
-// ---------------------------------------------------------------------------
-const BRIDGE_API_KEY = Symbol.for("gentle-shell-bridge/api/v1");
-const BRIDGE_API_SCHEMA = "gentle-shell-bridge/api";
-const BRIDGE_API_VERSION = 1;
-// The channel the bridge announces itself on. The string MIRRORS `src/api.ts`:
-// this file cannot import it, so the two are kept in sync by hand.
-const BRIDGE_READY_EVENT = "gentle-shell-bridge:ready";
-// The provider's stable id: the bridge replaces a provider registered under the
-// same id in place, so one page is one page however often it is registered.
-const CUSTOMIZE_PAGE_PROVIDER_ID = "herdr-gentle:customize";
-// The host page the Herdr page has to FOLLOW — never an index. The menu's pages are the first
-// appearance of each category in the rows the host maps (`visual-customize-view`), so a page nobody
-// ordered opens after every host page, i.e. after `Reset`, which is where this page used to land.
-// `Editor` is the host's own page name: naming a page instead of a position is what keeps this
-// honest when the host adds or reorders its own pages. A bridge that predates `categoryPlacement`
-// ignores the field and the page opens at the end again, exactly as before — degraded, never broken.
-const CUSTOMIZE_PAGE_AFTER_CATEGORY = "Editor";
-
-// The published object, gated exactly like the bridge's own `isBridgeApi`
-// (`src/api.ts`): identity strings plus the members this file calls. A foreign
-// payload, another major version or a partial object is ABSENT — never an error,
-// never guessed at, never overwritten.
-function publishedBridge() {
-  const slot = globalThis[BRIDGE_API_KEY];
-  if (!isRecord(slot)) return null;
-  if (slot.schema !== BRIDGE_API_SCHEMA || slot.version !== BRIDGE_API_VERSION) return null;
-  if (typeof slot.registerRows !== "function") return null;
-  if (typeof slot.registerSection !== "function" || typeof slot.createStore !== "function") return null;
-  return slot;
-}
-
-// A row's apply path — and it IS the overlay's own path (`applyCustomizePanel`),
-// not a copy: the same `writeThemeChoice` for the pinned theme, the same
-// `applyCustomizeSwitch` for the three switched settings, and therefore the same
-// Moshi prerequisite gate and the same "a refusal writes nothing" promise by
-// construction. It adds the two facts the overlay does not need: a row action
-// receives no ctx, so the page has no reload handle and the shared path reports a
-// restart instead of reloading (see `applyCustomizeSwitch`), and the page's rows
-// outlive the theme catalogue they were built from (T10).
-//
-// The catalogue guard lives HERE, on the page's own call site, and not in the
-// shared write: the command's picker and the mounted panel keep the 865d360
-// behavior byte for byte (S2), and no other surface can be affected by
-// construction. A name removed after the build is refused with the not-installed
-// notice and writes nothing; a catalogue that cannot be read at apply time gets
-// the page's own honest sentence and also writes nothing.
-//
-// A refusal is NOT re-thrown: the shared path reports it through the host's own
-// `ui.notify` and returns, which is one report — the same one the command gives.
-// Throwing on top of that would report it twice (the bridge reports a thrown
-// action again), so only an unexpected exception travels into the bridge's
-// channel.
-async function applyCustomizePageChoice(choice, ctx) {
-  if (isRecord(choice) && choice.settingId === CUSTOMIZE_THEME_SETTING_ID) {
-    const optionId = choice.optionId;
-    // The sync gate answers FIRST, exactly as it does on every other surface.
-    // While sync is on the pinned theme is not available at all, so asking the
-    // catalogue whether the theme still exists would answer a question the row
-    // cannot act on and would bury the one thing the user has to do first.
-    const syncOn = readCustomizeThemeState().sync === true;
-    if (!syncOn && typeof optionId === "string" && optionId.startsWith(CUSTOMIZE_THEME_OPTION_PREFIX)) {
-      const installed = themeStillInstalled(ctx, optionId.slice(CUSTOMIZE_THEME_OPTION_PREFIX.length));
-      if (!installed.ok) {
-        const notify = ctx?.ui?.notify;
-        if (typeof notify === "function") notify(installed.text, "warning");
-        return { model: customizePanelModel(ctx), close: false, reload: false };
-      }
-    }
-  }
-  return applyCustomizePanel(choice, ctx, { noReload: true });
-}
-
-// The one provider this extension contributes: the `Herdr` page (a row
-// CATEGORY, never `registerSection`, which is a sidebar card). `rows()` is called
-// on every menu build, so the model — and every `current()`, swatch and sync gate
-// inside it — is read live rather than captured at registration.
-function customizePageProvider(rowsModule, hostCtx) {
-  return {
-    id: CUSTOMIZE_PAGE_PROVIDER_ID,
-    category: rowsModule.CUSTOMIZE_ROWS_CATEGORY,
-    // The page sits between the host's `Editor` and `History` pages, the position the user named.
-    categoryPlacement: { after: CUSTOMIZE_PAGE_AFTER_CATEGORY },
-    rows() {
-      const ctx = hostCtx();
-      // No session ctx means no theme catalogue and no notify channel; an empty
-      // page is the honest answer, and `customizeRows` answers no rows for a
-      // model it cannot read anyway.
-      if (!ctx) return [];
-      return rowsModule.customizeRows({
-        model: () => customizePanelModel(ctx),
-        apply: (choice) => applyCustomizePageChoice(choice, ctx),
-      });
-    },
-  };
-}
-
-// The Gentle Shell customize page as a REGISTRATION LIFECYCLE, bound by the
-// factory beside the command (which is registered there too, unconditionally).
-// Additive by construction: nothing here can unregister or shadow the command.
-function registerCustomizePage(pi) {
-  let pageContext = null;
-  let disposePage = null;
-
-  function clearPage() {
-    const dispose = disposePage;
-    disposePage = null;
-    if (typeof dispose !== "function") return;
-    try {
-      dispose();
-    } catch {
-      // The bridge owns its own bus: a disposer that fails cannot make this file
-      // host a second page, so the failure is contained here.
-    }
-  }
-
-  // The one registration path `session_start` and the announce both use, so an
-  // announce and a later session cannot both register and a repeated announce
-  // cannot stack a second provider. A live provider IS the guard: re-registering
-  // would only ask the bus to replace an identical entry.
-  function registerPage() {
-    if (disposePage !== null) return;
-    // No session yet: `session_start` asks again once there is a ctx to build the
-    // model from.
-    if (!pageContext) return;
-    const bridge = publishedBridge();
-    // S2: nothing answered the handshake, so today's command stands alone.
-    if (!bridge) return;
-    const rowsModule = customizeRowsModule();
-    // An install without the sibling lib/ has no page to offer; the command and
-    // every other surface keep working.
-    if (!rowsModule) return;
-    let dispose = null;
-    try {
-      dispose = bridge.registerRows(customizePageProvider(rowsModule, () => pageContext));
-    } catch {
-      // A bus that refuses the provider (a host with no customize menu asks for
-      // nothing else): the command is already registered, so no surface is lost.
-      dispose = null;
-    }
-    if (typeof dispose === "function") disposePage = dispose;
-  }
-
-  // The symbol first: when the bridge is already published there is nothing to
-  // wait for and no listener is taken. Otherwise the announce is the only way a
-  // bridge that loads AFTER this extension is ever heard.
-  const events = pi?.events;
-  if (events && typeof events.on === "function" && !publishedBridge()) {
-    try {
-      events.on(BRIDGE_READY_EVENT, registerPage);
-    } catch {
-      // No bus and no ready event: `session_start` still tries the symbol.
-    }
-  }
-
-  pi.on("session_start", (_event, ctx) => {
-    pageContext = isRecord(ctx) ? ctx : null;
-    registerPage();
-  });
-
-  pi.on("session_shutdown", () => {
-    // The bridge's bus outlives the session, so only the provider is dropped:
-    // the command stays as registered, and the next session adds one page again
-    // instead of stacking a second one.
-    clearPage();
-    pageContext = null;
-  });
-}
-
 export default function (pi) {
-  // Registered before the pane gate on purpose: the switches are local state and
-  // must stay reachable from a plain Pi session outside a Herdr pane. S1: this is
-  // unconditional — the page below is additive, never a replacement.
-  if (typeof pi?.registerCommand === "function") {
-    pi.registerCommand("herdr-gentle:customize", {
-      description: "Customize Herdr Gentle Shell: sidebar agent rows, Moshi notifications and the Herdr theme",
-      handler: async (args, ctx) => {
-        await executeCustomize(args, ctx);
-      },
-    });
-  }
-  registerCustomizePage(pi);
   if (!enabled()) return;
 
   let rootSession = false;
@@ -3324,7 +1773,7 @@ export default function (pi) {
   // cleared on the matching `ui_prompt_end`, session reset, and shutdown.
   // Withdrawal (odd/tasks/ui-prompt-ask-origin): the host emits no origin
   // signal, so a Gentle Shell slash command rendering its option menu through
-  // `ctx.ui.select` (`/rdd`, `/warp` list, the `customize` fallback — all
+  // `ctx.ui.select` (`/rdd`, `/warp` list — all
   // `kind: "select"`) is indistinguishable from a real question at entry.
   // Entry therefore stays immediate (a real ask is never missed), and the leg
   // withdraws on the asymmetry a run genuinely blocked on its own dialog
@@ -3345,56 +1794,52 @@ export default function (pi) {
   let askIntentId;
   let askCounter = 0;
 
-  // Moshi replacement state (DESIGN §7): the session context the envelopes
-  // carry (undefined while the toggle is off or for a lineage child), the last
-  // ctx seen (so enabling mid-session still opens the row), and the tool that
-  // opened the current ask episode.
-  let moshiContext;
-  let moshiCtxRef;
   // Last context the host handed us, retained so a beat can ask the host's own
-  // live truth (`isIdle()`) instead of inferring a settle. Kept apart from
-  // `moshiCtxRef`, whose capture leg owns that reference.
+  // live truth (`isIdle()`) instead of inferring a settle.
   let settleCtx;
-  let lastAskToolName;
 
-  // Live background jobs (Gentle Shell `bash_background` / `monitor`) from the
-  // bus snapshot: session-scoped, edge-emitted, and therefore a hint with a
-  // freshness bound rather than proof. A live job is PENDING WORK — it holds
-  // the finish mint and keeps the row on the pink generic `gentle` wait — but
-  // it is never a display state of its own: no job count is published and no
-  // `job` token exists to render (odd/tasks/restore-done-idle.md).
+  // Live background jobs (Gentle Shell `bash_background` / `monitor`) from
+  // Gentle Shell's session-scoped bus snapshots/edges: a live job is PENDING
+  // WORK — it holds the finish mint and keeps the row on the pink generic
+  // `gentle` wait — but it is never a display state of its own: no job count is
+  // published and no `job` token exists to render (odd/tasks/restore-done-idle.md).
   let jobsSnapshot;
-  // One timer per live snapshot, armed for the instant that snapshot goes
-  // stale. The bus is edge-emitted, so a job whose exit snapshot never arrives
-  // would otherwise leave `freshRunningJobCount()` frozen at its last value
-  // with nothing left to publish the settle that follows: no beat, no `done`,
-  // and the row stays on the pink generic `gentle` for good. One beat at the
-  // expiry is enough — from that instant the hint is zero jobs, so the beat
-  // either mints `done` or reports the real activity that still holds it.
-  // Never a poll: a new snapshot replaces the timer, the session reset and
-  // shutdown drop it, and an empty snapshot drops it immediately.
-  let jobsExpiryTimer;
+  // One timer while a snapshot lists live jobs: after the re-sync bound the
+  // producer asks Gentle Shell for an authoritative replay instead of treating
+  // the snapshot as empty. Never a poll of the TUI; an empty snapshot, a
+  // settled edge, session reset and shutdown drop the timer.
+  let jobsResyncTimer;
 
-  function clearJobsExpiry() {
-    if (jobsExpiryTimer === undefined) return;
-    clearTimeout(jobsExpiryTimer);
-    jobsExpiryTimer = undefined;
+  function clearJobsResync() {
+    if (jobsResyncTimer === undefined) return;
+    clearTimeout(jobsResyncTimer);
+    jobsResyncTimer = undefined;
   }
 
-  function armJobsExpiry(at) {
-    clearJobsExpiry();
+  function requestJobsReplay() {
+    if (!rootSession || typeof sessionId !== "string" || sessionId.length === 0) return;
+    if (typeof pi?.events?.emit !== "function") return;
+    try {
+      pi.events.emit(HERDR_DESKTOP_TASKS_REQUEST_EVENT, { sessionId });
+    } catch {
+      // A host without the request channel keeps its edge snapshots.
+    }
+  }
+
+  function armJobsResync(at) {
+    clearJobsResync();
     const delay = Math.max(0, at + jobsSnapshotTtlMs() - Date.now());
-    jobsExpiryTimer = setTimeout(() => {
-      jobsExpiryTimer = undefined;
+    jobsResyncTimer = setTimeout(() => {
+      jobsResyncTimer = undefined;
       if (!rootSession) return;
-      schedulePublish();
+      requestJobsReplay();
+      if (jobsSnapshot && jobsSnapshot.jobs.length > 0) armJobsResync(Date.now());
     }, delay);
-    if (jobsExpiryTimer.unref) jobsExpiryTimer.unref();
+    if (jobsResyncTimer.unref) jobsResyncTimer.unref();
   }
 
   function freshRunningJobCount() {
     if (!jobsSnapshot) return 0;
-    if (Date.now() - jobsSnapshot.at > jobsSnapshotTtlMs()) return 0;
     const owner = jobsSnapshot.sessionId;
     const mine = sessionId;
     if (
@@ -3409,106 +1854,60 @@ export default function (pi) {
     return jobsSnapshot.jobs.length;
   }
 
+  function sessionOwnsEvent(value) {
+    const owner = typeof value.sessionId === "string" && value.sessionId.length > 0 ? value.sessionId : undefined;
+    if (!owner) return true;
+    if (typeof sessionId !== "string" || sessionId.length === 0) return true;
+    return owner === sessionId;
+  }
+
   // A job starting or ending is a state change: publish immediately so the
-  // `gentle` wait and the finish gate follow it. `at` is the arrival time the
-  // freshness bound measures from.
+  // `gentle` wait and the finish gate follow it. Both the sidebar snapshot and
+  // the Herdr desktop replay carry `{ sessionId, snapshot: { jobs: [...] } }`;
+  // finished tail entries carry `status` and are never running work.
   function onJobsSnapshot(value) {
     if (!isRecord(value) || !isRecord(value.snapshot) || !Array.isArray(value.snapshot.jobs)) return;
+    if (!sessionOwnsEvent(value)) return;
     noteActivity();
     const jobs = value.snapshot.jobs.filter(
-      (entry) => isRecord(entry) && typeof entry.id === "string" && entry.id.length > 0,
+      (entry) => isRecord(entry) && typeof entry.id === "string" && entry.id.length > 0 && entry.status === undefined,
     );
-    // Gentle Shell publishes a FINISHED TAIL: a job that already ended stays in
-    // the array carrying `status: "exited" | "stopped" | "failed"` (its
-    // `RunningJobDisplay`, optional so older publishers that list running jobs
-    // only keep validating). Only an entry with NO status is still running.
-    // Counting a tail entry made `activity` true forever: the row stayed on the
-    // pink generic `gentle` and the `done` mint — hence the finish token, the
-    // host `idle` edge and the Finished toast — never happened, on a panel that
-    // read `none running`. Any status, known or not, therefore stops counting.
-    // `jobs` is only read by freshRunningJobCount, so the filter lives here.
-    const live = jobs.filter((entry) => entry.status === undefined);
     jobsSnapshot = {
       sessionId: typeof value.sessionId === "string" ? value.sessionId : undefined,
-      jobs: live,
+      jobs,
       at: Date.now(),
     };
-    if (live.length > 0) armJobsExpiry(jobsSnapshot.at);
-    else clearJobsExpiry();
+    if (jobs.length > 0) armJobsResync(jobsSnapshot.at);
+    else clearJobsResync();
     schedulePublish();
   }
 
-  // Subscribed before the `enabled()` guard would matter: the bus event is
-  // session-scoped display data, so it is safe to observe anywhere. Hosts whose
-  // runtime has no event bus never see it (jobs stay at zero).
-  if (typeof pi?.events?.on === "function") pi.events.on(JOBS_SIDEBAR_EVENT, onJobsSnapshot);
-
-  function moshiCapture(ctx) {
-    const record = isRecord(ctx) ? ctx : undefined;
-    const file = typeof sessionFile === "string" ? sessionFile : "";
-    if (!file || moshiSessionIsChild(file)) {
-      moshiContext = undefined;
-      return;
-    }
-    const cwd = moshiFirstString(record?.cwd, process.cwd());
-    moshiContext = {
-      sessionId: moshiFirstString(sessionId, "pi"),
-      transcriptPath: file,
-      cwd,
-      modelName: moshiModelLabel(record?.model),
-      contextRemaining: moshiContextRemaining(record),
-      project: moshiProjectName(cwd, moshiTerminal()),
-    };
+  // A terminal job edge names the job that ended, so a missed full snapshot can
+  // never leave that job holding the session non-terminal.
+  function onJobSettled(value) {
+    if (!isRecord(value) || !isRecord(value.job)) return;
+    if (!sessionOwnsEvent(value)) return;
+    const id = value.job.id;
+    if (typeof id !== "string" || id.length === 0) return;
+    if (!jobsSnapshot || jobsSnapshot.jobs.length === 0) return;
+    const live = jobsSnapshot.jobs.filter((entry) => entry.id !== id);
+    if (live.length === jobsSnapshot.jobs.length) return;
+    noteActivity();
+    jobsSnapshot = { ...jobsSnapshot, jobs: live, at: Date.now() };
+    if (live.length > 0) armJobsResync(jobsSnapshot.at);
+    else clearJobsResync();
+    schedulePublish();
   }
 
-  function moshiEmit(eventName, extra = {}) {
-    if (!rootSession) return;
-    // THE gate for every envelope path: the opt-in flag is required here, on
-    // every path, with no per-event exception. A context captured while the
-    // channel was on is Chat View prefill only — it never authorizes a send.
-    if (!moshiEnabled()) return;
-    if (!moshiContext && !moshiEnsureContext()) return;
-    const context = moshiContext;
-    if (!context) return;
-    const envelope = {
-      type: "session.update",
-      source: MOSHI_AGENT,
-      sessionId: context.sessionId,
-      eventName,
-      cwd: context.cwd,
-      projectName: context.project,
-      ...moshiTerminal(),
-      modelName: context.modelName,
-      transcriptPath: context.transcriptPath,
-      requestedAt: new Date().toISOString(),
-      ...extra,
-    };
-    if (typeof context.contextRemaining === "number" && context.contextRemaining > 0) {
-      envelope.contextRemaining = Math.round(context.contextRemaining);
-    }
-    moshiSendEnvelope(envelope);
+  // Subscribed before the `enabled()` guard would matter: the bus events are
+  // session-scoped display data, so they are safe to observe anywhere. Hosts
+  // whose runtime has no event bus never see them (jobs stay at zero).
+  if (typeof pi?.events?.on === "function") {
+    pi.events.on(JOBS_SIDEBAR_EVENT, onJobsSnapshot);
+    pi.events.on(HERDR_DESKTOP_JOBS_EVENT, onJobsSnapshot);
+    pi.events.on(HERDR_DESKTOP_JOB_SETTLED_EVENT, onJobSettled);
   }
 
-  // The notifications name the project, so they must resolve it the way a send
-  // resolves its context — capturing on demand, which also keeps a channel
-  // enabled mid-session from announcing itself as a bare "Gentle".
-  function moshiNotifyProject() {
-    if (!moshiEnabled()) return "Gentle";
-    moshiEnsureContext();
-    return moshiContext?.project ?? "Gentle";
-  }
-
-  // Captures on demand and sends the silent carrier once per session, so
-  // enabling Moshi mid-session still opens the Chat View row instead of
-  // waiting for the next Pi session.
-  function moshiEnsureContext() {
-    if (moshiContext) return true;
-    if (!rootSession || !moshiEnabled()) return false;
-    moshiCapture(moshiCtxRef);
-    if (!moshiContext) return false;
-    moshiEmit("SessionStart");
-    return true;
-  }
   // Review leg: bounded acknowledged-execution signal. reviewCalls tracks
   // live ACKNOWLEDGED capture/group executions by toolCallId, opened only
   // on `tool_execution_start` with `reviewerRunAcknowledged: true` (a
@@ -3612,12 +2011,10 @@ export default function (pi) {
   let settledPendingExpiryTimer;
   // Finish episode (S2/T3): minted once at the settled-and-empty edge so the
   // row reads `done`, then republished unchanged (never refreshed) until the
-  // unseen cap expires. `donePending` carries the unannounced finish to the
-  // beat that actually delivers the token (S3), and `sawActivity` remembers
-  // that the session did work, so a session that never ran a turn stays idle.
-  // All three clear with the session and the moment any work reappears.
+  // unseen cap expires. `sawActivity` remembers that the session did work, so
+  // a session that never ran a turn stays idle. Both clear with the session and
+  // the moment any work reappears.
   let doneExpiry;
-  let donePending = false;
   let sawActivity = false;
   // Whether the settle this row sits in came from an observed turn
   // (`agent_settled`) rather than from the host-truth reconcile: only an
@@ -3635,11 +2032,10 @@ export default function (pi) {
   // so a stale binding can never gate the next one.
   let sessionReportPending = null;
 
-  // Retain the host context the settle reconcile reads (`isIdle()`), next to
-  // the Moshi capture reference it already replaced. A lifecycle event that
-  // arrives without a context must not erase the last truth we hold.
+  // Retain the host context the settle reconcile reads (`isIdle()`). A
+  // lifecycle event that arrives without a context must not erase the last
+  // truth we hold.
   function retainContext(ctx) {
-    moshiCtxRef = ctx;
     if (ctx) settleCtx = ctx;
   }
 
@@ -3860,43 +2256,14 @@ export default function (pi) {
     if (askActiveNow() && !askIntentId) {
       askCounter += 1;
       askIntentId = sanitizeId(undefined, `q${askCounter.toString(36)}-`);
-      // Moshi replacement (DESIGN §7): a real ask episode is the only
-      // intervention that reaches the phone — one approval_required per
-      // intentId, exactly like the Herdr toast, and never a speculative ask.
-      // `moshiContext` alone never authorizes it: the flag gates every send.
-      if (moshiEnabled()) {
-        const project = moshiNotifyProject();
-        moshiEmit("PermissionRequest", {
-          category: "approval_required",
-          phase: "waitingForApproval",
-          actionId: askIntentId,
-          title: `Gentle ask: ${project}`,
-          subtitle: "Answer in terminal",
-          message: `${project} has a question and is waiting for your answer. Return to Pi to respond.`,
-          ...(lastAskToolName ? { toolName: lastAskToolName } : {}),
-        });
-      }
     }
   }
 
   function updateBlocker() {
     if (!rootSession) return;
-    // Disabled sidebar hands the lifecycle back to native: no gentle
-    // labels are claimed. A stale active label is released once so the
-    // consumer can settle, then this leg stays silent.
-    if (!sidebarPublishingEnabled()) {
-      if (emittedLabel !== undefined) {
-        emittedLabel = undefined;
-        try {
-          pi.events.emit(BLOCKED_EVENT, { active: false });
-        } catch { /* best effort: a failure here is non-fatal */ }
-      }
-      return;
-    }
     ensureAskIntent();
     if (!askActiveNow()) {
       askIntentId = undefined;
-      lastAskToolName = undefined;
     }
     if (reviewActive && !reviewId) reviewId = sanitizeId(undefined, "r-");
     if (!reviewActive) reviewId = undefined;
@@ -4330,20 +2697,16 @@ export default function (pi) {
     if (activity) {
       sawActivity = true;
       doneExpiry = undefined;
-      donePending = false;
     } else if (settled && turnSettled) {
       if (doneExpiry === undefined && sawActivity) {
         doneExpiry = Date.now() + doneUnseenCapMs();
-        donePending = true;
         sawActivity = false;
       }
       if (doneExpiry !== undefined && Date.now() >= doneExpiry) {
         doneExpiry = undefined;
-        donePending = false;
       }
     } else {
       doneExpiry = undefined;
-      donePending = false;
     }
     tokens[DONE_TOKEN] = doneExpiry === undefined ? null : `${sessionHash}:${doneExpiry}`;
     if (changes.files > 0) {
@@ -4551,7 +2914,7 @@ export default function (pi) {
   let nativeSessionSeq = Date.now() * 1000;
 
   async function reportSession(sessionStartSource) {
-    if (!enabled() || !sidebarPublishingEnabled()) return;
+    if (!enabled()) return;
     const binding = nativeBinding();
     if (!binding) return;
     nativeSessionSeq += 1;
@@ -4615,24 +2978,6 @@ export default function (pi) {
     }
   }
 
-  // Moshi replacement (DESIGN §7, S3): the finish notification hangs off the
-  // synthesized `done` edge — the beat that delivered the finish token, minted
-  // only when the principal settled with zero delegates, pending launches, and
-  // live jobs — never off a raw native working->idle transition, which fires
-  // with work still left and used to skip `done` entirely.
-  function emitFinish() {
-    const project = moshiNotifyProject();
-    const lastLabel = lastFinishedLabel(tasks);
-    moshiEmit("AgentEnd", {
-      category: "task_complete",
-      title: `Gentle finished: ${project}`,
-      message:
-        lastLabel !== undefined
-          ? `${project} finished \u2014 ${lastLabel}. Return to Pi for what\u2019s next.`
-          : `${project} finished and is waiting for your next instruction.`,
-    });
-  }
-
   async function drainNative() {
     if (!enabled()) return;
     if (nativeInFlight) return;
@@ -4686,7 +3031,7 @@ export default function (pi) {
   }
 
   function queueNative() {
-    if (!enabled() || !sidebarPublishingEnabled()) return;
+    if (!enabled()) return;
     const want = desiredNativeReport();
     if (!want) return;
     // Dedupe against the newest report the host has, is getting, or is
@@ -4701,7 +3046,7 @@ export default function (pi) {
   }
 
   async function publishNow() {
-    if (!rootSession || !sidebarPublishingEnabled()) return;
+    if (!rootSession) return;
     if (publishInFlight) {
       // LIVE-3: an in-flight beat must never swallow a newer snapshot —
       // notably the true-empty settle idle, which has no later trigger
@@ -4715,7 +3060,7 @@ export default function (pi) {
     // `sessionReportPending`). A session that ended while the binding was in
     // flight publishes nothing: `rootSession` is re-read after the wait.
     await awaitSessionBinding();
-    if (!rootSession || !sidebarPublishingEnabled()) return;
+    if (!rootSession) return;
     // Host truth first: a settle this producer missed must be visible to both
     // the native report and the tokens built below.
     reconcileSettled();
@@ -4726,15 +3071,6 @@ export default function (pi) {
     if (Object.keys(tokens).length === 0) {
       maybeStopBeat();
       return;
-    }
-    // The finish notification is a Moshi envelope, not a Herdr token: it hangs
-    // off the minted done edge above, and announcing it here — before, and
-    // regardless of, the token publish — keeps a transport failure from
-    // swallowing it. Cleared with the announcement, so a retried beat can
-    // never duplicate it.
-    if (donePending) {
-      donePending = false;
-      emitFinish();
     }
     publishInFlight = true;
     try {
@@ -4878,11 +3214,10 @@ export default function (pi) {
     nativeLastOk = undefined;
     clearSettledPending();
     doneExpiry = undefined;
-    donePending = false;
     sawActivity = false;
     turnSettled = false;
     jobsSnapshot = undefined;
-    clearJobsExpiry();
+    clearJobsResync();
     errorCode = undefined;
     toolErrors = 0;
     liveGen += 1;
@@ -4966,7 +3301,6 @@ export default function (pi) {
     // `tool_call` proposal), keyed by call id so the matching end or
     // result closes them.
     if (typeof event.toolName === "string" && ASK_TOOLS.has(event.toolName)) {
-      lastAskToolName = event.toolName;
       askToolCalls.set(event.toolCallId, Date.now());
       if (askToolCalls.size > MAX_TRACKED_TASKS) {
         const oldest = askToolCalls.keys().next().value;
@@ -5338,7 +3672,12 @@ export default function (pi) {
     sessionManager = ctx.sessionManager;
     refreshSessionRef(ctx);
     retainContext(ctx);
-    if (moshiEnabled()) moshiEnsureContext();
+    // Gentle Shell's own session_start handler may bind its session manager
+    // after ours: ask for the running-jobs replay on the next tick so a long
+    // job already running at load/reload is never missed (S6).
+    setTimeout(() => {
+      if (rootSession) requestJobsReplay();
+    }, 0);
     // LIVE-1: bind the session before any state beat so Herdr attributes the
     // pane from the first frame (mirrors the managed publisher). The binding is
     // INITIATED here but not awaited: the host awaits this handler, and the
@@ -5423,17 +3762,6 @@ export default function (pi) {
   });
 
   pi.on("session_shutdown", () => {
-    // Close the Moshi row before the session state is dropped. The host
-    // awaits this handler, so the flush keeps the process alive until the
-    // envelope lands (or the bound expires).
-    if (moshiEnsureContext()) {
-      moshiEmit("SessionEnd", {
-        type: "session.closed",
-        category: "session_ended",
-        title: "Pi session ended",
-      });
-    }
-    moshiContext = undefined;
     rootSession = false;
     if (beatTimer) {
       clearInterval(beatTimer);
@@ -5446,6 +3774,5 @@ export default function (pi) {
       } catch { /* best effort: a failure here is non-fatal */ }
     }
     resetSessionState();
-    return moshiFlushSends(1000);
   });
 }

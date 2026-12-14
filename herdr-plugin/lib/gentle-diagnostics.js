@@ -29,22 +29,16 @@ const STATE_PLUGIN_ID = 'herdr-gentle-agents';
 const PLUGIN_ID = STATE_PLUGIN_ID;
 // Family of files proving a state dir is ours: when the Herdr-injected
 // dir (which changes with the plugin id) holds none of these while the
-// stored dir does, the stored dir wins so pre-rename flags stay readable.
+// stored dir does, the stored dir wins so durable state stays readable.
 // The active plugin id dir is a candidate here too, so this resolver names the
 // same directory as the daemon without needing the injected variable, and the
 // stored canonical dir is the final fallback (fresh install).
-// This family is IDENTICAL in the sidebar, daemon, worktree-mode and state
-// extension resolvers: a file one of them cannot see is state it reports as
-// missing, and the plugin toggles default to enabled when missing.
+// This family is IDENTICAL in the daemon, perf-trace and state-extension
+// resolvers: a file one of them cannot see is state it reports as missing.
 const STATE_KNOWN_FILES = [
-  'gentle-sidebar-mode.json',
-  'gentle-moshi.json',
-  'pi-extension-exclusion-owned',
   'gentle-status.pid',
   'gentle-interruptions.json',
   'installer-state',
-  'gentle-worktree-mode.json',
-  'gentle-plugin-tools.json',
 ];
 // S1c: the only basenames an injected state dir may have to be honoured — the
 // active plugin id Herdr injects today and the stored canonical segment — and
@@ -331,22 +325,6 @@ function indexPanesById(panes) {
   return byId;
 }
 
-function sidebarModeStatus(stateDir) {
-  const file = path.join(stateDir, 'gentle-sidebar-mode.json');
-  try {
-    const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return { enabled: false, malformed: true };
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (doc === null || typeof doc !== 'object' || Array.isArray(doc) || doc.version !== 1 || typeof doc.enabled !== 'boolean') {
-      return { enabled: false, malformed: true };
-    }
-    return { enabled: doc.enabled, malformed: false };
-  } catch (error) {
-    if (error?.code === 'ENOENT') return { enabled: true, malformed: false };
-    return { enabled: false, malformed: true };
-  }
-}
-
 // Pidfile presence is NOT liveness: parse the pid and signal 0 it.
 // Returns { present, pid, alive } — all best-effort, never throws.
 function daemonStatus(stateDir) {
@@ -470,7 +448,6 @@ module.exports = {
   loadPanes,
   indexPanesById,
   loadInterruptions,
-  sidebarModeStatus,
   daemonStatus,
   sidebarOverrideStatus,
   summarizePane,

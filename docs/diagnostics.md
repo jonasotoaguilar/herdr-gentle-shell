@@ -12,11 +12,7 @@ labels, or review verdicts. Herdr is reached only through fixed-argv
   (signal 0; presence alone is not liveness), producer/token freshness
   from one `herdr agent list` snapshot, managed sidebar override marker
   scan. Prints `pass:`/`warn:`/`fail:` lines plus actionable `remedy:`
-  lines. When native mode is selected
-  (`gentle-sidebar-mode.json` holding `{"version":1,"enabled":false}`), skips
-  inactive Gentle daemon/producer/override checks and still checks snapshot
-  availability. An invalid mode file fails closed without exposing its contents.
-  Exit 0 pass/warn only, 1 any fail or failed snapshot, 2 bad args.
+  lines. Exit 0 pass/warn only, 1 any fail or failed snapshot, 2 bad args.
 - `node herdr-plugin/bin/gentle-trace.js <pane-id>` — one JSON document for a pane
   (e.g. `wBG:p1`): safe ids, agent, display, roles, count, freshness
   booleans, identity session hash, and the safe interruption record.
@@ -45,9 +41,8 @@ distinct from an empty-but-successful view.
 - `HERDR_BIN_PATH` — Herdr binary (default `herdr`).
 - `GENTLE_STATUS_STATE_DIR` (else `HERDR_PLUGIN_STATE_DIR` only when it is
   the directory this package derives for that name under the resolved state
-  home, else the default plugins state dir) — read for `gentle-status.pid`,
-  the `gentle-sidebar-mode.json` (`{version:1,enabled:boolean}`; missing defaults
-  to Gentle mode), and the `gentle-interruptions.json` ledger
+  home, else the default plugins state dir) — read for `gentle-status.pid`
+  and the `gentle-interruptions.json` ledger
   (`{version:1,panes:{...}}` with only
   identity hash, whitelisted unfinished displays, finite timestamps, and
   reason `agent_disappeared`). A missing ledger is tolerated; a malformed

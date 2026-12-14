@@ -561,38 +561,19 @@ describe('interruption ledger', () => {
   });
 });
 
-describe('sidebar mode gate (S7 shared gate)', () => {
-  it('missing flag preserves existing publish behavior', () => {
-    const { entry } = workerEntry(sandbox, sessionPath(sandbox, 'gate-default'));
+describe('retired sidebar switch is ignored', () => {
+  it('a disabled legacy mode file never suppresses publishing', () => {
+    fs.writeFileSync(sidebarModeFile(sandbox), '{"version":1,"enabled":false}\n');
+    const { entry } = workerEntry(sandbox, sessionPath(sandbox, 'gate-off'));
     writeAgents(sandbox, [entry]);
     writePanes(sandbox, [{ pane_id: 'pane-1', tokens: {} }]);
     const result = runCli(sandbox, ['--once']);
     assert.equal(result.status, 0);
     assert.equal(result.stderr, '');
-    assert.ok(metaSets(sandbox).length > 0, 'missing flag must publish as before');
+    assert.ok(metaSets(sandbox).length > 0, 'retired switch must not gate sidebar tokens');
   });
 
-  it('disabled mode publishes nothing and clears only the owned family once', async () => {
-    fs.writeFileSync(sidebarModeFile(sandbox), '{"version":1,"enabled":false}\n');
-    const { entry } = workerEntry(sandbox, sessionPath(sandbox, 'gate-off'));
-    writeAgents(sandbox, [entry]);
-    writePanes(sandbox, [{ pane_id: 'pane-1', tokens: { gentle_state_worker: 'worker' } }]);
-    startDaemon(sandbox);
-    await waitFor('daemon pidfile', () => readPid(sandbox));
-    await waitFor('owned family cleared', () => metaCalls(sandbox).length > 0);
-    await new Promise((r) => setTimeout(r, 900));
-    const calls = metaCalls(sandbox);
-    assert.equal(metaSets(sandbox).length, 0, 'disabled mode must never set sidebar tokens');
-    assert.ok(calls.length > 0 && calls.length <= 10, `expected one clear burst, saw ${calls.length}`);
-    for (const line of calls) {
-      assert.ok(!line.includes(' --token '), `only owned clears, never sets; saw: ${line}`);
-    }
-    const settled = metaCalls(sandbox).length;
-    await new Promise((r) => setTimeout(r, 700));
-    assert.equal(metaCalls(sandbox).length, settled, 'clear must happen once, not every frame');
-  });
-
-  it('malformed flag fails closed with a bounded error and leaves the flag untouched', () => {
+  it('a malformed legacy mode file is ignored without error', () => {
     fs.writeFileSync(sidebarModeFile(sandbox), '{"version":1,"enabled":"nope"}\n');
     const before = fs.readFileSync(sidebarModeFile(sandbox), 'utf8');
     const { entry } = workerEntry(sandbox, sessionPath(sandbox, 'gate-bad'));
@@ -600,12 +581,12 @@ describe('sidebar mode gate (S7 shared gate)', () => {
     writePanes(sandbox, [{ pane_id: 'pane-1', tokens: {} }]);
     const result = runCli(sandbox, ['--once']);
     assert.equal(result.status, 0);
-    assert.match(result.stderr, /sidebar mode/);
-    assert.equal(metaSets(sandbox).length, 0, 'malformed flag must not publish');
-    assert.equal(fs.readFileSync(sidebarModeFile(sandbox), 'utf8'), before, 'daemon must never rewrite the flag');
+    assert.equal(result.stderr, '');
+    assert.ok(metaSets(sandbox).length > 0, 'malformed legacy flag must not gate publishing');
+    assert.equal(fs.readFileSync(sidebarModeFile(sandbox), 'utf8'), before, 'daemon never rewrites the legacy flag');
   });
 
-  it('--refresh never reactivates sidebar mode', async () => {
+  it('--refresh ignores the legacy flag and still publishes', async () => {
     const flag = '{"version":1,"enabled":false}\n';
     fs.writeFileSync(sidebarModeFile(sandbox), flag);
     const { entry } = workerEntry(sandbox, sessionPath(sandbox, 'gate-refresh'));
@@ -614,10 +595,8 @@ describe('sidebar mode gate (S7 shared gate)', () => {
     const result = runCli(sandbox, ['--refresh']);
     assert.equal(result.status, 0);
     assert.match(result.stdout, /refresh requested/);
-    assert.equal(fs.readFileSync(sidebarModeFile(sandbox), 'utf8'), flag);
     await waitFor('daemon pidfile', () => readPid(sandbox));
-    await new Promise((r) => setTimeout(r, 900));
-    assert.equal(fs.readFileSync(sidebarModeFile(sandbox), 'utf8'), flag, '--refresh must not touch the flag');
-    assert.equal(metaSets(sandbox).length, 0, 'no sidebar republish while native is selected');
+    await waitFor('sidebar publish', () => (metaSets(sandbox).length > 0 ? true : null));
+    assert.equal(fs.readFileSync(sidebarModeFile(sandbox), 'utf8'), flag, '--refresh never touches the legacy flag');
   });
 });

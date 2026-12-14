@@ -192,46 +192,8 @@ function runWithFiles(bin, args, files = {}) {
   return run(bin, args, files);
 }
 
-describe('doctor sidebar-mode handoff', () => {
-  it('native mode skips inactive Gentle checks without writes or private output', () => {
-    fs.writeFileSync(path.join(stateDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
-    fs.writeFileSync(path.join(stateDir, 'gentle-status.pid'), '4000000');
-    writeAgents([ownedEntry('wBG:p1', HASH_A, { stale: true })]);
-    const before = stateSnapshot();
-    const configBefore = fs.readFileSync(configFile, 'utf8');
-    const r = run(DOCTOR, []);
-    assert.equal(r.status, 0);
-    assert.equal(r.stdout, 'pass: native sidebar selected (Gentle supervision inactive)\npass: agent snapshot available (1 pane(s))\n');
-    assert.equal(r.stderr, '');
-    assert.equal(callCount(), 1);
-    assert.deepEqual(stateSnapshot(), before);
-    assert.equal(fs.readFileSync(configFile, 'utf8'), configBefore);
-  });
-
-  it('native mode still reports transport failure, never empty success', () => {
-    fs.writeFileSync(path.join(stateDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
-    const before = stateSnapshot();
-    const r = run(DOCTOR, [], { AGENTS_EXIT: '1' });
-    assert.equal(r.status, 1);
-    assert.equal(r.stdout, `pass: native sidebar selected (Gentle supervision inactive)\nfail: agent snapshot unavailable\nremedy: verify \`${fakeBin} agent list\` runs (HERDR_BIN_PATH) and retry\n`);
-    assert.equal(r.stderr, 'gentle-doctor: one or more checks failed\n');
-    assert.equal(callCount(), 1);
-    assert.deepEqual(stateSnapshot(), before);
-  });
-
-  it('malformed mode fails closed without publishing its contents or running Herdr', () => {
-    fs.writeFileSync(path.join(stateDir, 'gentle-sidebar-mode.json'), '{SECRET-MODE-BAIT');
-    const before = stateSnapshot();
-    const r = run(DOCTOR, []);
-    assert.equal(r.status, 1);
-    assert.equal(r.stdout, 'fail: sidebar mode invalid (Gentle publishing disabled)\nremedy: inspect gentle-sidebar-mode.json and node bin/gentle-sidebar.js status before changing modes\n');
-    assert.equal(r.stderr, 'gentle-doctor: one or more checks failed\n');
-    assert.equal(callCount(), 0);
-    assert.deepEqual(stateSnapshot(), before);
-  });
-
-  it('explicit Gentle mode retains the previous live checks and leaves its flag unchanged', () => {
-    fs.writeFileSync(path.join(stateDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: true }));
+describe('doctor live checks (no sidebar switch)', () => {
+  it('runs the live checks and leaves state untouched', () => {
     fs.writeFileSync(path.join(stateDir, 'gentle-status.pid'), String(process.pid));
     writeAgents([ownedEntry('wBG:p1', boundHashFor('wBG:p1'))]);
     fs.writeFileSync(configFile, '# BEGIN herdr-gentle-agents (managed; do not edit)\n[ui.sidebar.agents.rows_by_agent]\n# END herdr-gentle-agents\n');
@@ -244,39 +206,19 @@ describe('doctor sidebar-mode handoff', () => {
     assert.deepEqual(stateSnapshot(), before);
   });
 
-  it('injected new-id state dir keeps the stored pre-rename mode readable', () => {
-    const legacyDir = path.join(dir, 'xdg-state', 'herdr', 'plugins', 'herdr-gentle-agents');
-    fs.mkdirSync(legacyDir, { recursive: true });
-    fs.writeFileSync(path.join(legacyDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
-    writeAgents([ownedEntry('wBG:p1', HASH_A, { stale: true })]);
-    const before = stateSnapshot();
-    const configBefore = fs.readFileSync(configFile, 'utf8');
-    const r = run(DOCTOR, [], {
-      GENTLE_STATUS_STATE_DIR: undefined,
-      HERDR_PLUGIN_STATE_DIR: path.join(dir, 'injected-shell'),
-    });
-    assert.equal(r.status, 0);
-    assert.equal(r.stdout, 'pass: native sidebar selected (Gentle supervision inactive)\npass: agent snapshot available (1 pane(s))\n');
-    assert.equal(r.stderr, '');
-    assert.equal(callCount(), 1);
-    assert.deepEqual(stateSnapshot(), before);
-    assert.equal(fs.readFileSync(configFile, 'utf8'), configBefore);
-  });
-
-  it('explicit user state dir wins over injected and stored dirs', () => {
-    const legacyDir = path.join(dir, 'xdg-state', 'herdr', 'plugins', 'herdr-gentle-agents');
-    fs.mkdirSync(legacyDir, { recursive: true });
-    fs.writeFileSync(path.join(legacyDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
-    fs.writeFileSync(path.join(stateDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: true }));
+  it('ignores a retired sidebar mode file and never leaks its contents', () => {
     fs.writeFileSync(path.join(stateDir, 'gentle-status.pid'), String(process.pid));
     writeAgents([ownedEntry('wBG:p1', boundHashFor('wBG:p1'))]);
     fs.writeFileSync(configFile, '# BEGIN herdr-gentle-agents (managed; do not edit)\n[ui.sidebar.agents.rows_by_agent]\n# END herdr-gentle-agents\n');
-    const before = stateSnapshot();
-    const r = run(DOCTOR, [], { HERDR_PLUGIN_STATE_DIR: path.join(dir, 'injected-shell') });
-    assert.equal(r.status, 0);
-    assert.equal(r.stdout, `pass: daemon running (pid ${process.pid})\npass: 1/1 owned pane(s) with fresh activity\npass: managed sidebar override present\n`);
-    assert.equal(r.stderr, '');
-    assert.deepEqual(stateSnapshot(), before);
+    for (const mode of [JSON.stringify({ version: 1, enabled: false }), '{SECRET-MODE-BAIT']) {
+      fs.writeFileSync(path.join(stateDir, 'gentle-sidebar-mode.json'), mode);
+      const before = stateSnapshot();
+      const r = run(DOCTOR, []);
+      assert.equal(r.status, 0, 'a retired switch never disables supervision');
+      assert.match(r.stdout, /pass: daemon running/);
+      assert.ok(!r.stdout.includes('SECRET-MODE-BAIT') && !r.stderr.includes('SECRET-MODE-BAIT'));
+      assert.deepEqual(stateSnapshot(), before);
+    }
   });
 });
 
@@ -695,65 +637,6 @@ describe('C1 trace disappeared-agent merge', () => {
   });
 });
 
-// S15 identity rename: the daemon shares the stored-dir fallback contract
-// (same rule as diagnostics and the sidebar provider). Required directly
-// from the daemon module because no CLI flag observes the mode read: the
-// module has no load-time side effects (main is require-guarded).
-describe('daemon stored-dir fallback (S15)', () => {
-  it('reads the stored pre-rename mode under an injected new-id dir', () => {
-    const status = require('../herdr-plugin/bin/gentle-status.js');
-    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'gentle-daemon-state-'));
-    const legacyDir = path.join(sandbox, 'herdr', 'plugins', 'herdr-gentle-agents');
-    fs.mkdirSync(legacyDir, { recursive: true });
-    fs.writeFileSync(path.join(legacyDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
-    const saved = {
-      GENTLE_STATUS_STATE_DIR: process.env.GENTLE_STATUS_STATE_DIR,
-      HERDR_PLUGIN_STATE_DIR: process.env.HERDR_PLUGIN_STATE_DIR,
-      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
-    };
-    delete process.env.GENTLE_STATUS_STATE_DIR;
-    process.env.HERDR_PLUGIN_STATE_DIR = path.join(sandbox, 'injected-shell');
-    process.env.XDG_STATE_HOME = sandbox;
-    try {
-      assert.deepEqual(status.readSidebarMode(), { enabled: false, malformed: false, raw: null });
-    } finally {
-      for (const [key, value] of Object.entries(saved)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      fs.rmSync(sandbox, { recursive: true, force: true });
-    }
-  });
-
-  it('keeps the explicit user state dir without fallback', () => {
-    const status = require('../herdr-plugin/bin/gentle-status.js');
-    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'gentle-daemon-state-'));
-    const legacyDir = path.join(sandbox, 'herdr', 'plugins', 'herdr-gentle-agents');
-    fs.mkdirSync(legacyDir, { recursive: true });
-    fs.writeFileSync(path.join(legacyDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
-    const explicitDir = path.join(sandbox, 'explicit');
-    fs.mkdirSync(explicitDir, { recursive: true });
-    fs.writeFileSync(path.join(explicitDir, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: true }));
-    const saved = {
-      GENTLE_STATUS_STATE_DIR: process.env.GENTLE_STATUS_STATE_DIR,
-      HERDR_PLUGIN_STATE_DIR: process.env.HERDR_PLUGIN_STATE_DIR,
-      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
-    };
-    process.env.GENTLE_STATUS_STATE_DIR = explicitDir;
-    process.env.HERDR_PLUGIN_STATE_DIR = path.join(sandbox, 'injected-shell');
-    process.env.XDG_STATE_HOME = sandbox;
-    try {
-      assert.deepEqual(status.readSidebarMode(), { enabled: true, malformed: false, raw: null });
-    } finally {
-      for (const [key, value] of Object.entries(saved)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      fs.rmSync(sandbox, { recursive: true, force: true });
-    }
-  });
-});
-
 /* S15 daemon pid placement (black-box): the started daemon must write its
    pidfile into the stored dir when stored holds only the worktree disabled
    flag, keep that flag readable across pid creation, and stop without
@@ -793,7 +676,7 @@ describe('daemon pid placement under an injected dir (S15)', () => {
     const injected = path.join(sb, 'injected-shell');
     fs.mkdirSync(stored, { recursive: true });
     fs.mkdirSync(injected, { recursive: true });
-    fs.writeFileSync(path.join(stored, 'gentle-plugin-tools.json'), JSON.stringify({ version: 1 }));
+    fs.writeFileSync(path.join(stored, 'gentle-interruptions.json'), JSON.stringify({ version: 1, panes: {} }));
     const fake = path.join(sb, 'herdr');
     fs.writeFileSync(fake, FAKE_DAEMON_HERDR, { mode: 0o755 });
     const env = { ...process.env };
@@ -821,7 +704,7 @@ describe('daemon pid placement under an injected dir (S15)', () => {
       }
       return out;
     };
-    assert.ok(fs.existsSync(path.join(stored, 'gentle-plugin-tools.json')), 'the stored marker reveals the dir');
+    assert.ok(fs.existsSync(path.join(stored, 'gentle-interruptions.json')), 'the stored marker reveals the dir');
     try {
       const start = spawnSync('node', [DAEMON_BIN], { encoding: 'utf8', timeout: 15000, env });
       assert.equal(start.status, 0, `ensure failed: stdout=${start.stdout} stderr=${start.stderr}`);
@@ -836,7 +719,7 @@ describe('daemon pid placement under an injected dir (S15)', () => {
       const pid = Number(fs.readFileSync(storedPid, 'utf8').trim());
       assert.ok(Number.isSafeInteger(pid) && pid > 0, 'stored pid parses');
       assert.doesNotThrow(() => process.kill(pid, 0), 'daemon child is alive');
-      assert.ok(fs.existsSync(path.join(stored, 'gentle-plugin-tools.json')), 'the stored marker survives pid creation');
+      assert.ok(fs.existsSync(path.join(stored, 'gentle-interruptions.json')), 'the stored marker survives pid creation');
       assert.ok(!fs.existsSync(injectedPid), 'no pidfile leaks into the injected dir');
     } finally {
       try {
@@ -864,12 +747,12 @@ describe('daemon pid placement under an injected dir (S15)', () => {
 });
 
 describe('daemon resolver on explicit empty GENTLE (S15)', () => {
-  it('keeps the stored dir instead of an injected dir holding flags', () => {
+  it('keeps the stored dir instead of an injected dir holding state files', () => {
     const status = require('../herdr-plugin/bin/gentle-status.js');
     const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'gentle-daemon-empty-'));
     const stored = path.join(sandbox, 'herdr', 'plugins', 'herdr-gentle-agents');
     fs.mkdirSync(stored, { recursive: true });
-    fs.writeFileSync(path.join(stored, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
+    fs.writeFileSync(path.join(stored, 'gentle-interruptions.json'), '{"version":1,"panes":{}}\n');
     const injected = path.join(sandbox, 'injected-shell');
     fs.mkdirSync(injected, { recursive: true });
     fs.writeFileSync(path.join(injected, 'gentle-status.pid'), '123456\n');
@@ -882,68 +765,9 @@ describe('daemon resolver on explicit empty GENTLE (S15)', () => {
     process.env.HERDR_PLUGIN_STATE_DIR = injected;
     process.env.XDG_STATE_HOME = sandbox;
     try {
-      assert.deepEqual(status.readSidebarMode(), { enabled: false, malformed: false, raw: null });
-    } finally {
-      for (const [key, value] of Object.entries(saved)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      fs.rmSync(sandbox, { recursive: true, force: true });
-    }
-  });
-
-  it('still honors an injected dir that IS the derived active-id dir when GENTLE is omitted', () => {
-    const status = require('../herdr-plugin/bin/gentle-status.js');
-    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'gentle-daemon-omit-'));
-    // S1c/T12: an injected path is honoured only when it IS the directory this
-    // package derives for that name under the resolved state home. “injected-shell”
-    // would be ignored, and the stored dir it then falls back to reads as enabled
-    // (missing means enabled), hiding which directory was used. A disabled flag in
-    // the derived injected dir is therefore the observable.
-    const injected = path.join(sandbox, 'herdr', 'plugins', 'herdr-gentle-shell');
-    fs.mkdirSync(injected, { recursive: true });
-    fs.writeFileSync(path.join(injected, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
-    const saved = {
-      GENTLE_STATUS_STATE_DIR: process.env.GENTLE_STATUS_STATE_DIR,
-      HERDR_PLUGIN_STATE_DIR: process.env.HERDR_PLUGIN_STATE_DIR,
-      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
-    };
-    delete process.env.GENTLE_STATUS_STATE_DIR;
-    process.env.HERDR_PLUGIN_STATE_DIR = injected;
-    process.env.XDG_STATE_HOME = sandbox;
-    try {
-      assert.deepEqual(status.readSidebarMode(), { enabled: false, malformed: false, raw: null });
-    } finally {
-      for (const [key, value] of Object.entries(saved)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      fs.rmSync(sandbox, { recursive: true, force: true });
-    }
-  });
-
-  it('ignores an owned-basename injected dir under a different root', () => {
-    const status = require('../herdr-plugin/bin/gentle-status.js');
-    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'gentle-daemon-foreign-root-'));
-    // S1c/T12: an owned basename under another root used to select there, which
-    // split the daemon (it receives the variable) from every producer (which
-    // derives its own state home). One known file there is what made it win.
-    const injected = path.join(sandbox, 'other-herdr', 'herdr-gentle-shell');
-    fs.mkdirSync(injected, { recursive: true });
-    fs.writeFileSync(path.join(injected, 'gentle-sidebar-mode.json'), JSON.stringify({ version: 1, enabled: false }));
-    const saved = {
-      GENTLE_STATUS_STATE_DIR: process.env.GENTLE_STATUS_STATE_DIR,
-      HERDR_PLUGIN_STATE_DIR: process.env.HERDR_PLUGIN_STATE_DIR,
-      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
-    };
-    delete process.env.GENTLE_STATUS_STATE_DIR;
-    process.env.HERDR_PLUGIN_STATE_DIR = injected;
-    process.env.XDG_STATE_HOME = sandbox;
-    try {
-      // The foreign flag is invisible: the daemon resolves the stored dir, where
-      // the missing mode default means enabled.
-      assert.deepEqual(status.readSidebarMode(), { enabled: true, malformed: false, raw: null });
-      assert.ok(!fs.existsSync(path.join(injected, 'gentle-status.pid')), 'nothing is written into the foreign dir');
+      assert.equal(status.requestRefresh(), true);
+      assert.ok(fs.existsSync(path.join(stored, 'gentle-status.refresh')), 'writes to the stored dir');
+      assert.ok(!fs.existsSync(path.join(injected, 'gentle-status.refresh')), 'nothing lands in the injected dir');
     } finally {
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[key];
@@ -972,10 +796,10 @@ describe('diagnostics resolver known-file family', () => {
     return { root, xdg, stored, injected, env: { XDG_STATE_HOME: xdg, HERDR_PLUGIN_STATE_DIR: injected } };
   }
 
-  it('a stored dir holding only the plugin-tools toggle wins over an empty injected dir', () => {
-    const fixture = resolverSandbox('tools');
+  it('a stored dir holding only a current state file wins over an empty injected dir', () => {
+    const fixture = resolverSandbox('state');
     try {
-      fs.writeFileSync(path.join(fixture.stored, 'gentle-plugin-tools.json'), '{"version":1,"odd":false,"issues":false}\n');
+      fs.writeFileSync(path.join(fixture.stored, 'gentle-interruptions.json'), '{"version":1,"panes":{}}\n');
       assert.equal(diag.resolveStateDir(fixture.env), fixture.stored);
     } finally {
       fs.rmSync(fixture.root, { recursive: true, force: true });
@@ -997,7 +821,7 @@ describe('diagnostics resolver known-file family', () => {
     try {
       const activeId = path.join(fixture.xdg, 'herdr', 'plugins', 'herdr-gentle-shell');
       fs.mkdirSync(activeId, { recursive: true });
-      fs.writeFileSync(path.join(activeId, 'gentle-sidebar-mode.json'), '{"version":1,"enabled":false}\n');
+      fs.writeFileSync(path.join(activeId, 'gentle-interruptions.json'), '{"version":1,"panes":{}}\n');
       assert.equal(diag.resolveStateDir({ XDG_STATE_HOME: fixture.xdg }), activeId);
       assert.equal(
         diag.resolveStateDir({ XDG_STATE_HOME: fixture.xdg, HERDR_PLUGIN_STATE_DIR: activeId }),
@@ -1022,7 +846,7 @@ describe('diagnostics resolver known-file family', () => {
   it('an explicit user override wins and is resolved to an absolute path', () => {
     const fixture = resolverSandbox('explicit');
     try {
-      fs.writeFileSync(path.join(fixture.stored, 'gentle-plugin-tools.json'), '{"version":1,"odd":false,"issues":false}\n');
+      fs.writeFileSync(path.join(fixture.stored, 'gentle-interruptions.json'), '{"version":1,"panes":{}}\n');
       fs.writeFileSync(path.join(fixture.injected, 'gentle-status.pid'), '123\n');
       const explicit = path.join(fixture.root, 'explicit');
       fs.mkdirSync(explicit, { recursive: true });

@@ -247,10 +247,7 @@ function backupPathFor(file) {
 
 // Atomic write with backup: temp file in the target directory, then rename.
 // On any failure the original is untouched and the temp is removed.
-// This serves the sidebar block only: the theme projection that used to share
-// it (bin/configure-theme.js) no longer exists, because Herdr theme sync now
-// runs inside the Pi package (lib/herdr-theme-apply.js) and owns its config
-// write end to end.
+// This serves the sidebar block only.
 function writeAtomic(file, next, backup) {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
@@ -327,10 +324,7 @@ function removeManaged(text) {
 
 // Reload the running Herdr server after a write. The reporters are injectable
 // so a caller can keep its own single-result stdout contract without
-// duplicating the spawn, timeout and exit semantics; the defaults are exactly
-// the sidebar CLI's previous behaviour. There is no second theme writer to
-// inject them for any more: theme sync reloads from the Pi package
-// (lib/herdr-theme-apply.js).
+// duplicating the spawn, timeout and exit semantics.
 function reloadConfig(log = (message) => console.log(message), warn = (message) => console.error(message)) {
   const result = spawnSync(herdrBinary(), ['server', 'reload-config'], {
     encoding: 'utf8',

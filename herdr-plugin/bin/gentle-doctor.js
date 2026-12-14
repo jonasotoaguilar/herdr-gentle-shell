@@ -60,27 +60,6 @@ function main() {
   const lines = [];
   let failed = false;
   const stateDir = diag.resolveStateDir();
-  const mode = diag.sidebarModeStatus(stateDir);
-  if (mode.malformed) {
-    process.stdout.write('fail: sidebar mode invalid (Gentle publishing disabled)\nremedy: inspect gentle-sidebar-mode.json and node bin/gentle-sidebar.js status before changing modes\n');
-    process.stderr.write('gentle-doctor: one or more checks failed\n');
-    return 1;
-  }
-  // Native mode is an intentional handoff, not a broken Gentle daemon.
-  if (!mode.enabled) {
-    lines.push('pass: native sidebar selected (Gentle supervision inactive)');
-    const agents = diag.loadAgents();
-    if (agents === null) {
-      lines.push('fail: agent snapshot unavailable');
-      lines.push(`remedy: verify \`${diag.herdrBinary()} agent list\` runs (HERDR_BIN_PATH) and retry`);
-      process.stdout.write(`${lines.join('\n')}\n`);
-      process.stderr.write('gentle-doctor: one or more checks failed\n');
-      return 1;
-    }
-    lines.push(`pass: agent snapshot available (${agents.length} pane(s))`);
-    process.stdout.write(`${lines.join('\n')}\n`);
-    return 0;
-  }
 
   // 1. Daemon pidfile liveness (signal 0; never equate presence with life).
   const daemon = diag.daemonStatus(stateDir);

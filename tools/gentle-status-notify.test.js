@@ -22,8 +22,7 @@ const contract = require('../herdr-plugin/lib/gentle-tokens.js');
 
 // No daemon toast copy remains: the daemon emits no desktop notification
 // for any display (native Herdr attention owns ask + finish); the tests
-// below pin that silence. Moshi copy lives in the extension and is pinned
-// by tools/gentle-moshi-integration.test.js.
+// below pin that silence: the plugin owns no notification surface.
 const PROJECT_NAME = 'myproj';
 
 const FAKE_HERDR = `#!/bin/sh

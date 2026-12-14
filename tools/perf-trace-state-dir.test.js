@@ -95,7 +95,7 @@ describe('perf trace state dir compatibility', { concurrency: false }, () => {
     for (const owned of ['herdr-gentle-shell', 'herdr-gentle-agents']) {
       const injected = path.join(root, 'other-herdr', owned);
       fs.mkdirSync(injected, { recursive: true });
-      fs.writeFileSync(path.join(injected, 'gentle-moshi.json'), '{"enabled":true}\n');
+      fs.writeFileSync(path.join(injected, 'gentle-status.pid'), '1\n');
       const withVariable = dirOf({ XDG_STATE_HOME: xdg, HERDR_PLUGIN_STATE_DIR: injected });
       assert.equal(withVariable, stored, `${owned} under a foreign root is ignored`);
       assert.equal(withVariable, dirOf({ XDG_STATE_HOME: xdg }), `the injected variable changes nothing for ${owned}`);
@@ -108,7 +108,7 @@ describe('perf trace state dir compatibility', { concurrency: false }, () => {
   test('an owned-basename injected dir under the same root is honoured (symlinked and relative spellings)', () => {
     const { root, xdg, activeId } = sandbox('owned-same-root');
     fs.mkdirSync(activeId, { recursive: true });
-    fs.writeFileSync(path.join(activeId, 'gentle-moshi.json'), '{"enabled":true}\n');
+    fs.writeFileSync(path.join(activeId, 'gentle-status.pid'), '1\n');
     const link = path.join(root, 'plugins-link');
     fs.symlinkSync(path.join(xdg, 'herdr', 'plugins'), link, 'dir');
     const symlinked = path.join(link, 'herdr-gentle-shell');
@@ -164,14 +164,14 @@ describe('perf trace state dir compatibility', { concurrency: false }, () => {
   test('the active-id dir wins when only it holds a file of ours (legacy install)', () => {
     const { xdg, activeId } = sandbox('active-id');
     fs.mkdirSync(activeId, { recursive: true });
-    fs.writeFileSync(path.join(activeId, 'gentle-moshi.json'), '{"enabled":true}\n');
+    fs.writeFileSync(path.join(activeId, 'gentle-status.pid'), '1\n');
     assert.equal(dirOf({ XDG_STATE_HOME: xdg }), activeId, 'found without the injected variable');
     assert.equal(dirOf({ XDG_STATE_HOME: xdg, HERDR_PLUGIN_STATE_DIR: activeId }), activeId, 'found with it');
   });
 
   test('a stored-only flag keeps the trace on the stored dir', () => {
     const { xdg, stored, injected } = sandbox('stored');
-    fs.writeFileSync(path.join(stored, 'gentle-sidebar-mode.json'), '{"version":1,"enabled":false}\n');
+    fs.writeFileSync(path.join(stored, 'gentle-status.pid'), '1\n');
     assert.equal(dirOf({ XDG_STATE_HOME: xdg, HERDR_PLUGIN_STATE_DIR: injected }), stored);
   });
 

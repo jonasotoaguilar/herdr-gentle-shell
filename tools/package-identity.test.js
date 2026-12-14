@@ -35,14 +35,7 @@ describe('Pi package identity', () => {
 
   it('declares the Pi extensions and every declared file exists', () => {
     const declared = PKG.pi?.extensions ?? [];
-    // Three extensions: the Herdr state producer, the worktree session opener
-    // that stays with Herdr (S6), and the theme sync follower. Everything else
-    // was removed.
-    assert.deepEqual(declared, [
-      './extensions/gentle-herdr-state.ts',
-      './extensions/herdr-session-open.ts',
-      './extensions/herdr-theme-sync.ts',
-    ]);
+    assert.deepEqual(declared, ['./extensions/gentle-herdr-state.ts']);
     for (const rel of declared) {
       assert.ok(fs.existsSync(path.join(REPO_ROOT, rel)), `missing extension ${rel}`);
     }
@@ -50,7 +43,7 @@ describe('Pi package identity', () => {
 
   it('ships only Pi-side surfaces in the npm tarball', () => {
     assert.ok(Array.isArray(PKG.files) && PKG.files.length > 0, 'package.json must declare files[]');
-    for (const required of ['extensions', 'bin', 'lib', 'docs', 'README.md', 'DESIGN.md']) {
+    for (const required of ['extensions', 'lib', 'docs', 'README.md', 'DESIGN.md']) {
       assert.ok(PKG.files.includes(required), `files[] must include ${required}`);
     }
     for (const excluded of ['herdr-plugin', 'tools', 'scripts', 'odd']) {
