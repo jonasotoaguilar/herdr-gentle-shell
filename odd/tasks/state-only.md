@@ -29,12 +29,19 @@ Sidebar design stays: agents/roles, exact `+N`/`-N` changes, `gentle`/`ask`/`blo
 
 ## Tasks
 
-- T1 Remove the Herdr panel opener (`herdr_session_open`, lib, docs, tests). (S1)
-- T2 Remove customize panel, bridge page, customize rows/panel libs and `/herdr-gentle:customize` command. (S2, S5)
-- T3 Remove Moshi integration everywhere. (S3)
-- T4 Remove sidebar toggle/mode gate, theme sync extension/libs/toggles and legacy known-file references. (S4, S5, S7)
-- T5 Fix job detection via Gentle Shell job events + replay without TTL fail-open. (S6)
-- T6 Update package/manifest/docs/surface tests and run full suite. (S7)
+- T1 Remove the Herdr panel opener (`herdr_session_open`, lib, docs, tests). (S1) status: DONE — commit 7ad7c7c.
+- T2 Remove customize panel, bridge page, customize rows/panel libs and `/herdr-gentle:customize` command. (S2, S5) status: DONE — commit 01269e4.
+- T3 Remove Moshi integration everywhere. (S3) status: DONE — commit 01269e4.
+- T4 Remove sidebar toggle/mode gate, theme sync extension/libs/toggles and legacy known-file references. (S4, S5, S7) status: DONE — commit 01269e4.
+- T5 Fix job detection via Gentle Shell job events + replay without TTL fail-open. (S6) status: DONE — commit 01269e4.
+- T6 Update package/manifest/docs/surface tests and run full suite. (S7) status: DONE — commit 01269e4; 692/692 tests green.
+
+## Slice boundary
+
+Commit 7ad7c7c removes T1 (session opener, 2861 lines). Commit 01269e4 covers
+T2-T6 (state-only cleanup + job detection fix, 22395 changed lines total with
+T1). This is one large removal/refactor slice past ~400 lines; delivery shape
+(push/PR/chained slices) is left to the human.
 
 ## Log
 
