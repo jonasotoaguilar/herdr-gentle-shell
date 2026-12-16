@@ -128,6 +128,43 @@ test('the report seq is time-seeded, not a zero-based counter', async () => {
   server.close();
 });
 
+// Herdr's managed sidecar `herdr-agent-state.ts` shares the same source
+// (`herdr:pi`) and watermark. It seeds its counter once at load and only ever
+// increments by one per report, and it knows nothing about delegates or jobs,
+// so it reports `idle` at every main-agent turn end (a Finished notification
+// mid-work). Re-anchoring OUR seq to the live clock on every report keeps us
+// strictly above that load-seeded counter, so Herdr ignores the managed
+// publisher's stale-seq reports and this producer stays the single accepted
+// state writer for the pane.
+test('every report re-anchors its seq to the live clock, outrunning a load-seeded dual publisher', async () => {
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+  try {
+    const factory = await loadRuntime('runtime-c');
+    const h = harness();
+    factory(h.pi);
+    h.fire('session_start', { reason: 'startup' }, { ...rootContext(), isIdle: () => true });
+    await settle();
+    const first = bindings().at(-1)?.params.seq;
+    assert.ok(Number.isSafeInteger(first), 'first runtime must bind');
+
+    // The rival's counter is load-seeded and barely moved by now.
+    const rivalSeq = first + 2;
+    await settle(40);
+    h.fire('agent_start', {}, rootContext());
+    await settle(400);
+
+    const after = bindings().at(-1)?.params.seq;
+    assert.ok(
+      Number.isSafeInteger(after) && after > rivalSeq + 1000,
+      `a fresh report must be clock-anchored and outrun the rival watermark (got ${after} vs rival ${rivalSeq})`,
+    );
+    const stateSeq = states().at(-1)?.params.seq;
+    assert.ok(stateSeq > after, 'state reports keep increasing past the binding');
+  } finally {
+    server.close();
+  }
+});
+
 test('a fresh runtime reports a seq above the previous runtime', async () => {
   await new Promise((resolve) => server.listen(sockPath, resolve));
   const first = await loadRuntime('runtime-b1');
