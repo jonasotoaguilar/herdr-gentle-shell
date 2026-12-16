@@ -4,7 +4,12 @@
 // namespaced `herdr:blocked` labels, for the herdr-gentle-agents consumer
 // daemon (task 7) to reduce into sidebar state. Ships ALONGSIDE the
 // managed-by-herdr sidecar `herdr-agent-state.ts` (HERDR_INTEGRATION_ID=pi,
-// v9); never modifies, reinstalls, or imports it.
+// v9); never modifies, reinstalls, or imports it. That sidecar shares the
+// `herdr:pi` source, knows nothing about delegates or jobs, and reports
+// `idle` at every main-agent turn end; this producer keeps its own seq
+// clock-anchored on every report so Herdr's per-source watermark always
+// accepts ours and silently ignores the sidecar's stale-seq state (never
+// run two naive publishers: see allocateNativeSeq).
 //
 // DESIGN.md §4 producer contract (abridged, normative details there):
 //   source id `gentle:v1`; sessionHash = base64url(sha256(agent_session path))
@@ -1971,6 +1976,20 @@ export default function (pi) {
   // `agent_session` binding at the old session; the consumer then rejects the
   // fresh tokens (session-hash mismatch) and the sidebar stays on `idle`.
   let nativeSeq = Date.now() * 1000;
+  // Allocate the seq for the next native report. Re-anchoring to the live
+  // clock on EVERY report (never just previous + 1) keeps us strictly newer at
+  // Herdr's per-source watermark (`herdr:pi`) than the managed sidecar
+  // `herdr-agent-state.ts`, which seeds its counter once at load and only
+  // increments by one per report. That publisher knows nothing about
+  // delegates or background jobs, so it reports `idle` at every main-agent
+  // turn end — Herdr then fires a Finished notification mid-work. With our
+  // seq always clock-anchored, the managed sidecar's stale-seq report is
+  // accepted by the API and silently ignored by the pane state, so this
+  // producer stays the single accepted state writer for the pane.
+  function allocateNativeSeq() {
+    nativeSeq = Math.max(nativeSeq + 1, Date.now() * 1000);
+    return nativeSeq;
+  }
   let nativeInFlight = false;
   let nativePending = null;
   // The report currently on the wire. The drain loop clears `nativePending`
@@ -2930,8 +2949,7 @@ export default function (pi) {
       if (!enabled()) return;
       const binding = nativeBinding();
       if (!binding) return;
-      nativeSeq += 1;
-      const seq = nativeSeq;
+      const seq = allocateNativeSeq();
       const params = {
         pane_id: paneId,
         source: NATIVE_SOURCE,
@@ -3013,9 +3031,9 @@ export default function (pi) {
           ok = await nativeOrdered(async () => {
             // Allocate the seq INSIDE the serialized write so arrival order at
             // Herdr always matches increasing seq (session + state share one
-            // watermark per source).
-            nativeSeq += 1;
-            const seq = nativeSeq;
+            // watermark per source; see allocateNativeSeq for the dual
+            // publisher arbitration).
+            const seq = allocateNativeSeq();
             for (let attempt = 0; attempt < NATIVE_MAX_ATTEMPTS && !ok; attempt += 1) {
               ok = await sendRequestAttempt(
                 {
